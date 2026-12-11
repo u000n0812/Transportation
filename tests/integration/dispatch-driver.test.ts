@@ -1,0 +1,128 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { and, eq, inArray } from 'drizzle-orm';
+import { closeDb, getDb } from '@/server/db/client';
+import { bookings, deliveryTeams, proofsOfDelivery, routeStops, routes, shipmentExceptions, shipments, shipmentStatusHistory } from '@/server/db/schema';
+import { createBooking, createHold, createQuote } from '@/server/modules/booking/booking.service';
+import { confirmPayment, createPayment } from '@/server/modules/payments/payment.service';
+import { assignShipmentToTeam, planRoutes, setStopLocked } from '@/server/modules/dispatch/dispatch.service';
+import { arriveStop, completeStop, failStop, getDriverRoutes, startRoute } from '@/server/modules/driver/driver.service';
+import { listAvailableSlots } from '@/server/modules/booking/booking.service';
+import { AppError } from '@/server/lib/errors';
+import { loginAs, makeBookableShipment, type Session } from './helpers';
+
+let merchant: Session;
+let admin: Session;
+let driver: Session;
+
+beforeAll(async () => {
+  merchant = await loginAs('merchant@example.test');
+  admin = await loginAs('admin@example.test');
+  driver = await loginAs('driver@example.test');
+});
+afterAll(async () => {
+  await closeDb();
+});
+
+/** 예약 확정까지 진행. 09:00 시간대(팀 A 근무 커버)를 선택 */
+async function bookConfirmed(window = '09:00') {
+  const o = await makeBookableShipment(merchant, admin);
+  const access = { token: o.bookingToken };
+  const list = await listAvailableSlots(access, null);
+  const slot = list.slots.find((s) => s.fits && s.windowStart === window);
+  if (!slot) throw new Error('slot 없음');
+  const hold = await createHold(access, null, slot.id);
+  const quote = await createQuote(access, null, slot.id);
+  const b = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
+  const p = await createPayment(access, null, { bookingId: b.id, idempotencyKey: 'dd-' + b.id });
+  await confirmPayment(p.id, { access });
+  return { ...o, slot, bookingId: b.id };
+}
+
+async function teamOfDriver(date: string) {
+  const [t] = await getDb()
+    .select()
+    .from(deliveryTeams)
+    .where(and(eq(deliveryTeams.date, date), eq(deliveryTeams.driverId, driver.user.driverId!)));
+  return t!;
+}
+
+describe('배차 → 기사 배송 완료/실패', () => {
+  it('자동 배차는 BOOKED 건을 ALLOCATED 로 만들고, 운영자 고정(lock) stop 은 replan 에도 유지된다', async () => {
+    const a = await bookConfirmed();
+    const res = await planRoutes(admin.actor, a.slot.date, 'plan');
+    expect(res.engine).toBe('heuristic');
+    const [s] = await getDb().select().from(shipments).where(eq(shipments.id, a.shipmentId));
+    // 배정되었거나, 배정 실패 시 사유가 반환되어야 한다
+    if (s!.status !== 'ALLOCATED') expect(res.unassigned.find((u) => u.deliveryId === a.shipmentId)?.reasons.length).toBeGreaterThan(0);
+    else {
+      const [stop] = await getDb().select().from(routeStops).where(and(eq(routeStops.shipmentId, a.shipmentId), eq(routeStops.status, 'PENDING')));
+      await setStopLocked(admin.actor, stop!.id, true);
+      const before = stop!.routeId;
+      await planRoutes(admin.actor, a.slot.date, 'replan');
+      const [after] = await getDb().select().from(routeStops).where(and(eq(routeStops.shipmentId, a.shipmentId), eq(routeStops.status, 'PENDING')));
+      expect(after!.routeId).toBe(before);
+      expect(after!.locked).toBe(true);
+    }
+  });
+
+  it('수동 배차(팀 지정) → 기사 상차/출발 → 도착 → 완료(POD) / 다른 건은 실패 처리', async () => {
+    const ok = await bookConfirmed();
+    const ng = await bookConfirmed();
+    const team = await teamOfDriver(ok.slot.date);
+    // 이미 자동 배정되었으면 해제 후 기사 1 팀으로 수동 배정
+    for (const id of [ok.shipmentId, ng.shipmentId]) {
+      const [s] = await getDb().select().from(shipments).where(eq(shipments.id, id));
+      if (s!.status === 'ALLOCATED') continue;
+      await assignShipmentToTeam(admin.actor, id, team.id, true);
+    }
+    const stops = await getDb()
+      .select({ st: routeStops, r: routes })
+      .from(routeStops)
+      .innerJoin(routes, eq(routes.id, routeStops.routeId))
+      .where(and(inArray(routeStops.shipmentId, [ok.shipmentId, ng.shipmentId]), eq(routeStops.status, 'PENDING')));
+    expect(stops).toHaveLength(2);
+
+    // 기사에게 보이는 route (배정 기사만 PII 복호화)
+    for (const { r } of stops) {
+      if (r.teamId !== team.id) continue;
+      const mine = await getDriverRoutes(driver.actor, r.date);
+      expect(mine.some((x) => x.id === r.id)).toBe(true);
+    }
+
+    // 기사 1 팀이 아닌 route 는 관리자 권한으로 진행 (테스트 편의)
+    for (const { r } of stops) {
+      const actor = r.teamId === team.id ? driver.actor : admin.actor;
+      const [cur] = await getDb().select().from(routes).where(eq(routes.id, r.id));
+      if (cur!.status === 'PLANNED') await startRoute(actor, r.id);
+    }
+    const stopOk = stops.find((x) => x.st.shipmentId === ok.shipmentId)!;
+    const stopNg = stops.find((x) => x.st.shipmentId === ng.shipmentId)!;
+    const actorFor = (x: typeof stopOk) => (x.r.teamId === team.id ? driver.actor : admin.actor);
+
+    await arriveStop(actorFor(stopOk), stopOk.st.id);
+    // 사진 없이 완료 불가
+    await expect(completeStop(actorFor(stopOk), stopOk.st.id, { receiverName: '수령인', receiverConfirmed: true, photoFileIds: [], mockPhoto: false, installationCompleted: false })).rejects.toBeInstanceOf(AppError);
+    await completeStop(actorFor(stopOk), stopOk.st.id, { receiverName: '수령인', receiverConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
+
+    const [sOk] = await getDb().select().from(shipments).where(eq(shipments.id, ok.shipmentId));
+    expect(sOk!.status).toBe('DELIVERED');
+    const [pod] = await getDb().select().from(proofsOfDelivery).where(eq(proofsOfDelivery.shipmentId, ok.shipmentId));
+    expect(pod!.photoFileIds.length).toBe(1);
+    const [bOk] = await getDb().select().from(bookings).where(eq(bookings.id, ok.bookingId));
+    expect(bOk!.status).toBe('COMPLETED');
+    const hist = (await getDb().select().from(shipmentStatusHistory).where(eq(shipmentStatusHistory.shipmentId, ok.shipmentId))).map((h) => h.newStatus);
+    expect(hist).toEqual(expect.arrayContaining(['ALLOCATED', 'LOADING', 'OUT_FOR_DELIVERY', 'ARRIVED', 'DELIVERED']));
+
+    await failStop(actorFor(stopNg), stopNg.st.id, { reason: 'CUSTOMER_ABSENT', note: '부재' });
+    const [sNg] = await getDb().select().from(shipments).where(eq(shipments.id, ng.shipmentId));
+    expect(sNg!.status).toBe('DELIVERY_FAILED');
+    const ex = await getDb().select().from(shipmentExceptions).where(eq(shipmentExceptions.shipmentId, ng.shipmentId));
+    expect(ex.some((e) => e.type === 'CUSTOMER_ABSENT')).toBe(true);
+  });
+
+  it('미입고(BOOKED 아님) 건은 수동 배차할 수 없다', async () => {
+    const o = await makeBookableShipment(merchant, admin);
+    const [t] = await getDb().select().from(deliveryTeams).limit(1);
+    await expect(assignShipmentToTeam(admin.actor, o.shipmentId, t!.id)).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+});

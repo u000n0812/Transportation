@@ -1,0 +1,48 @@
+# 로컬 개발/데모용. 실제 운영 비밀값을 이 파일에 넣지 마세요.
+#   docker compose up -d db                 # DB만 띄우고 npm run dev 로 개발
+#   docker compose --profile app up --build # DB + migrate + app 전체 실행
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bigslot
+      POSTGRES_PASSWORD: bigslot
+      POSTGRES_DB: bigslot
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/docker-init-test-db.sql:/docker-entrypoint-initdb.d/10-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bigslot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    profiles: ["app"]
+    build: { context: ., target: tools }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://bigslot:bigslot@db:5432/bigslot
+    # 데모 데이터까지 넣으려면: command: ["npx", "tsx", "scripts/seed.ts", "--reset"]
+    command: ["npx", "tsx", "scripts/migrate.ts"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  app:
+    profiles: ["app"]
+    build: { context: ., target: runner }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://bigslot:bigslot@db:5432/bigslot
+    ports:
+      - "3000:3000"
+    volumes:
+      - uploads:/app/storage/uploads
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+volumes:
+  pgdata:
+  uploads:

@@ -1,0 +1,11 @@
+node_modules
+.next
+.env
+.env.*
+!.env.example
+storage/uploads
+test-results
+playwright-report
+coverage
+*.tsbuildinfo
+.git
