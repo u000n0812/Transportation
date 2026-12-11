@@ -93,7 +93,9 @@ DB에는 UTC(`timestamptz`)로 저장하고, 화면 표시와 날짜 계산은 A
   - TOTP 2단계 인증(RFC 6238, ±1 step, 같은 step 재사용 차단). 비밀키는 PII와 같은 키로 암호화해 저장합니다.
   - `ADMIN_2FA_REQUIRED=true`면 등록 전까지 콘솔 API와 화면을 막고 등록 화면만 보여줍니다.
   - `ADMIN_IP_ALLOWLIST`(정확 IP / IPv4 CIDR): 로그인, API, 페이지 모두에서 검사합니다.
-    - 클라이언트 IP는 X-Forwarded-For 첫 값이므로, **이 헤더를 덮어쓰는 신뢰 프록시 뒤에서만 유효합니다**.
+    - 클라이언트 IP(`lib/client-ip.ts`)는 X-Forwarded-For의 **오른쪽에서 `TRUSTED_PROXY_HOPS`번째 값**(우리 프록시가 기록한 값)입니다. 맨 앞 값은 클라이언트가 위조할 수 있으므로 쓰지 않습니다.
+    - 같은 값을 rate limit 키와 감사로그에도 씁니다. 프록시 없이 Next 서버를 직접 노출하면 위조를 막을 수 없으므로 운영에서는 반드시 프록시 뒤에 둡니다.
+  - TOTP 등록 QR은 서버에서 SVG로 생성합니다(비밀키를 외부 QR 서비스로 보내지 않음).
 - PII:
   - 전화번호와 상세주소는 AES-256-GCM으로 암호화해 저장합니다(`*_enc`).
   - 고객 식별에는 HMAC 전화번호 해시를 씁니다.
@@ -108,7 +110,7 @@ DB에는 UTC(`timestamptz`)로 저장하고, 화면 표시와 날짜 계산은 A
 | 정교한 경로 최적화 | **구현됨**: `ORToolsRoutingEngine` → `workers/ortools/solve.py`(VRPTW). 지도 API 거리 행렬로 교체하면 정확도가 오름 |
 | 신규 역할(창고, 설치, CS, 정산) | enum과 RBAC 매핑은 존재 → 화면과 API 권한 추가 |
 | 실 PG / 알림톡 / 지도 | 각 Provider 인터페이스의 구현 추가, env로 선택 |
-| 반품/회수 물류 | **구현됨**: 회수 슬롯 예약(같은 capacity 모델). 다음: 회수 stop을 경로 엔진에 포함 |
+| 반품/회수 물류 | **구현됨**: 회수 슬롯 예약(같은 capacity 모델), 회수 stop(`route_stops.kind=PICKUP`)을 배송과 같은 경로 엔진으로 배차, 기사 현장 회수/실패 |
 | B2B API(판매사 시스템 연동) | `/api/merchant/orders`를 API key 인증으로 개방, webhook으로 상태 푸시 |
 | 실시간 위치 | ADR-005 법률 검토 후 `LOCATION_TRACKING_MODE=live`, 보존기간 job 이미 존재 |
 

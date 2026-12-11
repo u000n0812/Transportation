@@ -3,6 +3,7 @@ import { base32Decode, base32Encode, otpauthUri, totpAt, verifyTotp } from '@/se
 import { ipAllowed } from '@/server/auth/admin-security';
 import { backoffMs } from '@/server/modules/jobs/queue';
 import { previousPeriod } from '@/server/modules/settlements/settlement.service';
+import { clientIpFromHeaders } from '@/server/lib/client-ip';
 
 // RFC 6238 부록 B 테스트 벡터 (SHA1 secret = "12345678901234567890"), 8자리 값의 하위 6자리
 const RFC_SECRET = base32Encode(Buffer.from('12345678901234567890'));
@@ -53,5 +54,21 @@ describe('운영 유틸', () => {
   it('전월 정산 기간', () => {
     expect(previousPeriod('2026-12-11')).toBe('2026-11');
     expect(previousPeriod('2027-01-02')).toBe('2026-12');
+  });
+});
+
+describe('클라이언트 IP 추출 (신뢰 프록시)', () => {
+  const h = (xff?: string, real?: string) => new Headers({ ...(xff ? { 'x-forwarded-for': xff } : {}), ...(real ? { 'x-real-ip': real } : {}) });
+  it('프록시 1단: 클라이언트가 위조한 앞쪽 값이 아니라 프록시가 덧붙인 마지막 값을 쓴다', () => {
+    expect(clientIpFromHeaders(h('10.0.0.1, 198.51.100.7'), 1)).toBe('198.51.100.7');
+    expect(clientIpFromHeaders(h('198.51.100.7'), 1)).toBe('198.51.100.7');
+  });
+  it('프록시 2단(CDN → LB): 오른쪽에서 두 번째 값', () => {
+    expect(clientIpFromHeaders(h('1.2.3.4, 198.51.100.7, 203.0.113.9'), 2)).toBe('198.51.100.7');
+  });
+  it('단수가 항목 수보다 크면 맨 앞 값, 헤더가 없으면 x-real-ip, 둘 다 없으면 null', () => {
+    expect(clientIpFromHeaders(h('198.51.100.7'), 3)).toBe('198.51.100.7');
+    expect(clientIpFromHeaders(h(undefined, '203.0.113.5'), 1)).toBe('203.0.113.5');
+    expect(clientIpFromHeaders(h(), 1)).toBeNull();
   });
 });

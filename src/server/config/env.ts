@@ -18,6 +18,8 @@ const EnvSchema = z.object({
   RATE_LIMIT_STORE: z.enum(['memory', 'db']).default('memory'),
   /** 관리자 접근 허용 IP 목록 (쉼표 구분, 비우면 제한 없음). 예: 10.0.0.1,203.0.113.7 */
   ADMIN_IP_ALLOWLIST: z.string().optional().default(''),
+  /** X-Forwarded-For 를 덧붙이는 신뢰 프록시 단수 (client-ip.ts 참고) */
+  TRUSTED_PROXY_HOPS: z.coerce.number().int().min(1).max(5).default(1),
   /** true 이면 관리자 로그인 시 TOTP 2단계 인증 필수 */
   ADMIN_2FA_REQUIRED: z
     .string()

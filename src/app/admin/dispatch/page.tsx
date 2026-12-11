@@ -64,18 +64,31 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
             {pickups.length > 0 && (
               <section className="card mt-3" data-testid="return-pickups">
                 <h2 className="mb-2 font-semibold">반품 회수 예정 ({pickups.length})</h2>
-                <p className="mb-2 text-xs text-slate-500">회수 건은 slot capacity 를 사용합니다. 경로 엔진 연동 전까지 운영자가 팀에 수동 안내합니다.</p>
+                <p className="mb-2 text-xs text-slate-500">회수 건도 slot capacity 를 사용하며, 자동 계획/수동 배정/드래그앤드롭으로 팀 route 에 들어갑니다.</p>
                 <ul className="space-y-1 text-sm">
-                  {pickups.map((p) => (
-                    <li key={p.p.id} className="flex flex-wrap gap-2 rounded border border-violet-200 px-2 py-1">
-                      <Link className="font-mono text-brand-700" href={`/admin/shipments/${p.p.shipmentId}`}>
-                        {p.code}
-                      </Link>
-                      <span className="text-xs">
-                        {p.p.windowStart}~{p.p.windowEnd} · {p.district ?? p.p.zone} · {p.p.units}U · {p.p.status}
-                      </span>
-                    </li>
-                  ))}
+                  {pickups.map((p) => {
+                    const assignedTeam = board.teams.find((t) => t.route?.stops.some((x) => x.kind === 'PICKUP' && x.shipmentId === p.p.shipmentId && ACTIVE.includes(x.status)));
+                    const canAssign = p.p.status === 'SCHEDULED' && !assignedTeam;
+                    const body = (
+                      <>
+                        <div className="flex flex-wrap gap-2">
+                          <Link className="font-mono text-brand-700" href={`/admin/shipments/${p.p.shipmentId}`}>
+                            {p.code}
+                          </Link>
+                          <span className="text-xs">
+                            {p.p.windowStart}~{p.p.windowEnd} · {p.district ?? p.p.zone} · {p.p.units}U · {p.p.status}
+                          </span>
+                          {assignedTeam && <Badge tone="violet">{assignedTeam.name} 배정</Badge>}
+                        </div>
+                        {canAssign && <AssignControl shipmentId={p.p.shipmentId} teams={teamOptions} />}
+                      </>
+                    );
+                    return (
+                      <li key={p.p.id} className="rounded border border-violet-200 px-2 py-1" data-testid={`pickup-${p.code}`}>
+                        {canAssign ? <DraggableItem data={{ kind: 'shipment', shipmentId: p.p.shipmentId, code: p.code }}>{body}</DraggableItem> : body}
+                      </li>
+                    );
+                  })}
                 </ul>
               </section>
             )}
@@ -115,6 +128,7 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
                           const body = (
                             <div className="flex flex-wrap items-center gap-2 px-2 py-1">
                               <span className="w-6 text-center font-bold">{s.sequence}</span>
+                              {s.kind === 'PICKUP' && <Badge tone="violet">회수</Badge>}
                               <Link className="font-mono text-brand-700" href={`/admin/shipments/${s.shipmentId}`}>
                                 {s.code}
                               </Link>

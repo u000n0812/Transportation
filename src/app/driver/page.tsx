@@ -70,9 +70,11 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
                 <StopCard
                   key={s.id}
                   routeStarted={r.status === 'IN_PROGRESS'}
-                  requiresInstall={Boolean(s.site?.installationRequested)}
+                  requiresInstall={s.kind === 'DELIVERY' && Boolean(s.site?.installationRequested)}
                   stop={{
                     id: s.id,
+                    kind: s.kind,
+                    returnReason: s.returnReason,
                     sequence: s.sequence,
                     status: s.status,
                     shipmentId: s.shipmentId,

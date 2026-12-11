@@ -6,6 +6,7 @@ import { decryptPII, encryptPII } from '../lib/crypto';
 import { AppError, notFound } from '../lib/errors';
 import { now } from '../lib/clock';
 import { audit, type Actor } from '../modules/audit/audit.service';
+import QRCode from 'qrcode';
 import { generateTotpSecret, otpauthUri, verifyTotp } from './totp';
 
 /** 관리 콘솔 역할 (IP 제한 / 2단계 인증 대상) */
@@ -15,7 +16,7 @@ export const isConsoleRole = (role: string) => (CONSOLE_ROLES as string[]).inclu
 /**
  * 관리자 IP 허용 목록 (ADMIN_IP_ALLOWLIST, 쉼표 구분 / 비우면 제한 없음).
  * 정확한 IP 또는 IPv4 CIDR(a.b.c.d/n) 지원.
- * ⚠️ client IP 는 x-forwarded-for 첫 값을 사용하므로, 반드시 이 헤더를 덮어쓰는 신뢰 가능한 프록시/LB 뒤에서 운영해야 한다.
+ * client IP 는 lib/client-ip.ts 가 신뢰 프록시 단수(TRUSTED_PROXY_HOPS) 기준으로 X-Forwarded-For 오른쪽에서 추출한다.
  */
 export function ipAllowed(ip: string | null | undefined, allowlist: string = env().ADMIN_IP_ALLOWLIST): boolean {
   const list = allowlist
@@ -74,7 +75,10 @@ export async function beginMfaSetup(actor: Actor) {
   const secret = generateTotpSecret();
   await getDb().update(users).set({ totpSecretEnc: encryptPII(secret), totpLastStep: null }).where(eq(users.id, u.id));
   await audit(getDb(), actor, 'auth.mfa_setup_started', 'user', u.id);
-  return { secret, otpauthUri: otpauthUri(u.email, secret) };
+  const uri = otpauthUri(u.email, secret);
+  // QR 은 서버에서 SVG 로 생성한다 (외부 QR 서비스에 비밀키를 보내지 않음)
+  const svg = await QRCode.toString(uri, { type: 'svg', errorCorrectionLevel: 'M', margin: 2 });
+  return { secret, otpauthUri: uri, qrDataUrl: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}` };
 }
 
 export async function enableMfa(actor: Actor, code: string) {

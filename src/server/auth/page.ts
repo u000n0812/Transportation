@@ -5,6 +5,7 @@ import { getUserBySessionToken, SESSION_COOKIE, actorFromUser, type SessionUser 
 import { ROLE_HOME } from './rbac';
 import { ipAllowed, isConsoleRole } from './admin-security';
 import type { Actor } from '../modules/audit/audit.service';
+import { clientIpFromHeaders } from '../lib/client-ip';
 
 /** 서버 컴포넌트용 현재 사용자 */
 export async function currentUser(): Promise<SessionUser | null> {
@@ -18,7 +19,7 @@ export async function requirePageUser(roles: Role[]): Promise<{ user: SessionUse
   if (!user) redirect('/login');
   if (!roles.includes(user.role)) redirect(ROLE_HOME[user.role]);
   const h = await headers();
-  const ip = h.get('x-forwarded-for')?.split(',')[0]?.trim() ?? h.get('x-real-ip') ?? null;
+  const ip = clientIpFromHeaders(h);
   if (isConsoleRole(user.role) && !ipAllowed(ip)) redirect('/login?reason=ip');
   return { user, actor: actorFromUser(user, ip) };
 }

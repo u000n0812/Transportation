@@ -19,7 +19,7 @@ export default async function SecurityPage() {
         <section className="card text-sm">
           <h2 className="font-semibold">관리자 IP 허용 목록</h2>
           <p className="mt-1">{allow.length ? allow.join(', ') : '제한 없음 (ADMIN_IP_ALLOWLIST 미설정)'}</p>
-          <p className="mt-1 text-xs text-slate-500">환경변수 ADMIN_IP_ALLOWLIST 로 설정합니다 (정확한 IP 또는 IPv4 CIDR). x-forwarded-for 를 덮어쓰는 신뢰 가능한 프록시 뒤에서만 유효합니다.</p>
+          <p className="mt-1 text-xs text-slate-500">환경변수 ADMIN_IP_ALLOWLIST 로 설정합니다 (정확한 IP 또는 IPv4 CIDR). 접속 IP 는 X-Forwarded-For 의 오른쪽에서 TRUSTED_PROXY_HOPS 번째 값(신뢰 프록시가 기록한 값)을 사용합니다.</p>
         </section>
       </div>
     </>

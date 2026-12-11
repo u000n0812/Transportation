@@ -116,7 +116,7 @@ npm run test:e2e
 npm run check
 ```
 - `npm test`: unit + integration(concurrency, security 포함). 테스트 DB(`TEST_DATABASE_URL`)를 reset하고 seed한 뒤 실행합니다.
-- `npm run test:e2e`: 프로덕션 빌드 후 Playwright(375×812, Chromium)로 happy path, 실패 경로, 반품·정산·신규 화면 스모크를 실행합니다(테스트 DB, 포트 3100).
+- `npm run test:e2e`: 프로덕션 빌드 후 Playwright(375×812, Chromium)로 happy path, 실패 경로, 반품 회수(드래그앤드롭 배차 → 기사 회수), 기사 위치 전송(테스트 서버만 live 모드 + mock 좌표), 정산, 2FA QR, 신규 화면 스모크를 실행합니다(테스트 DB, 포트 3100).
 - `npm run check`: lint + typecheck + test + build.
 
 ## Provider 모드 (Mock / Sandbox / Production)
@@ -137,8 +137,8 @@ Sandbox와 Production 모드로 바꾸려면 adapter 구현과 키 설정, 공�
 | 배차 드래그앤드롭 | `/admin/dispatch` | 미배정 카드를 팀으로 끌어 배정, 다른 팀으로 이동(원자적 재배정), 같은 팀 안에서 순서 변경. 시간창/적재 위반 시 확인 후 강제 배정. 버튼 방식도 그대로 유지 |
 | 기사 실시간 위치 전송 | `/driver` | `LOCATION_TRACKING_MODE=live` + 기사 동의 + 배송 시작 상태에서만 60초 간격 전송, 일시정지 가능 |
 | 월 정산 | `/admin/settlements`, `/merchant/settlements` | 배송 완료 건 기준 초안 생성 → 확정 → 청구 처리. CSV(개인정보 없음). 판매사는 확정된 정산서만 조회 |
-| 반품 회수 | 배송 상세의 반품 패널, `/admin/returns` | 반품 요청 → (배송된 물품이면) 실제 capacity 슬롯으로 회수 일정 → 회수 → 판매사 인계 |
-| 관리자 보안 | `/admin/security` | TOTP 2단계 인증(RFC 6238), 콘솔 IP allowlist(`ADMIN_IP_ALLOWLIST`), `ADMIN_2FA_REQUIRED=true`면 등록 전까지 콘솔 사용 차단 |
+| 반품 회수 | 배송 상세의 반품 패널, `/admin/returns`, 배차 보드, 기사 화면 | 반품 요청 → (배송된 물품이면) 실제 capacity 슬롯으로 회수 일정 → 회수 stop 으로 배차(자동 계획/수동/드래그앤드롭) → 기사 현장 회수(사진·인계 확인) 또는 실패(일정 취소·capacity 반환) → 판매사 인계 |
+| 관리자 보안 | `/admin/security` | TOTP 2단계 인증(RFC 6238, 서버 생성 QR 로 등록), 콘솔 IP allowlist(`ADMIN_IP_ALLOWLIST`, 신뢰 프록시 단수 `TRUSTED_PROXY_HOPS` 기준 IP 추출), `ADMIN_2FA_REQUIRED=true`면 등록 전까지 콘솔 사용 차단 |
 | 레이트리밋 저장소 | - | `RATE_LIMIT_STORE=db`면 여러 인스턴스가 PostgreSQL 버킷을 공유(DB 장애 시 메모리로 fallback) |
 
 ## 문서

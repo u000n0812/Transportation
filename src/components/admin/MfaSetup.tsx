@@ -7,10 +7,10 @@ import { api, errorText } from '../client-api';
 /** 관리자 2단계 인증(TOTP) 등록/해제 */
 export function MfaSetup({ enabled, required }: { enabled: boolean; required: boolean }) {
   const router = useRouter();
-  const [setup, setSetup] = useState<{ secret: string; otpauthUri: string } | null>(null);
+  const [setup, setSetup] = useState<{ secret: string; otpauthUri: string; qrDataUrl?: string } | null>(null);
   const [code, setCode] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
-  const post = async (body: unknown) => api<{ secret: string; otpauthUri: string }>('/api/auth/mfa', { body });
+  const post = async (body: unknown) => api<{ secret: string; otpauthUri: string; qrDataUrl?: string }>('/api/auth/mfa', { body });
   return (
     <section className="card space-y-3" data-testid="mfa-setup">
       <h2 className="font-semibold">2단계 인증 (TOTP)</h2>
@@ -34,12 +34,16 @@ export function MfaSetup({ enabled, required }: { enabled: boolean; required: bo
       )}
       {setup && (
         <div className="space-y-2 text-sm">
-          <p>인증 앱(Google Authenticator, Microsoft Authenticator 등)에서 &quot;설정 키 입력&quot;으로 아래 키를 등록하세요. 키는 다시 표시되지 않습니다.</p>
+          <p>인증 앱(Google Authenticator, Microsoft Authenticator 등)으로 QR 코드를 스캔하거나, &quot;설정 키 입력&quot;으로 아래 키를 등록하세요. 키와 QR은 다시 표시되지 않습니다.</p>
+          {setup.qrDataUrl && (
+            // eslint-disable-next-line @next/next/no-img-element -- 서버 생성 data URL (최적화 대상 아님)
+            <img src={setup.qrDataUrl} alt="2단계 인증 등록 QR 코드" width={180} height={180} className="rounded border border-slate-200 bg-white" data-testid="mfa-qr" />
+          )}
           <p className="break-all rounded bg-slate-100 p-2 font-mono text-xs" data-testid="mfa-secret">
             {setup.secret}
           </p>
           <details className="text-xs text-slate-500">
-            <summary>otpauth URI (QR 생성기에 붙여넣기 가능)</summary>
+            <summary>otpauth URI</summary>
             <p className="break-all font-mono">{setup.otpauthUri}</p>
           </details>
         </div>

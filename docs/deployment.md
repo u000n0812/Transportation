@@ -50,14 +50,16 @@ docker compose --profile app up --build
 ```
 이 명령은 DB, 마이그레이션, 앱, job worker를 띄웁니다. 데모 데이터가 필요하면 `migrate` 서비스의 command를 seed로 바꿉니다(파일 주석 참고).
 
-> 이 MVP 작성 환경에서는 Docker daemon을 쓸 수 없어 이미지 빌드는 실행하지 못했습니다(`docker compose config` 문법 검증만 함).
+> 이 MVP 작성 환경에서는 Docker daemon은 띄웠지만 base image를 받지 못해 이미지 빌드를 끝까지 실행하지 못했습니다.
+> Docker Hub는 429(rate limit)를 반환했고, 공식 미러(public.ecr.aws)의 이미지 저장소 CDN은 네트워크 허용 목록에 없었습니다. `docker compose config` 문법 검증은 통과했습니다.
+> Docker Hub rate limit을 피하려면 미러를 지정해 빌드할 수 있습니다: `docker build --build-arg NODE_IMAGE=public.ecr.aws/docker/library/node:22-bookworm-slim .`
 > 대신 같은 단계(`npm ci`, `npm run build`, `npm run db:migrate`, `next start`)를 로컬 PostgreSQL로 검증했습니다.
 
 ## 4. 운영 전 필수 점검
 - [ ] HTTPS 종단(로드밸런서 또는 프록시). `APP_ENV=production`이면 쿠키에 Secure가 붙습니다.
 - [ ] 다중 인스턴스라면 `RATE_LIMIT_STORE=db`를 설정합니다.
 - [ ] 콘솔 계정 보안: `ADMIN_2FA_REQUIRED=true`를 설정합니다. 사무실/VPN IP가 고정이면 `ADMIN_IP_ALLOWLIST`도 설정합니다.
-  - 프록시가 `X-Forwarded-For`를 클라이언트 값으로 덮어쓰는지 확인합니다(그렇지 않으면 위조 가능).
+  - `TRUSTED_PROXY_HOPS`를 실제 프록시 단수에 맞춥니다(LB 1단=1, CDN→LB=2). 앱 컨테이너는 프록시를 거치지 않고는 접근할 수 없게 둡니다.
 - [ ] 업로드 파일 스토리지를 S3 호환으로 교체하거나 공유 볼륨을 씁니다. 버킷은 비공개로 둡니다.
 - [ ] DB 접근은 private network에서만 허용합니다. 앱 계정에는 최소 권한을 줍니다.
 - [ ] 로그 수집 시 PII 마스킹을 다시 확인합니다(logger는 마스킹하지만 인프라 로그도 확인).

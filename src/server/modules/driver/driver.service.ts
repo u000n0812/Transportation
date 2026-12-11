@@ -20,6 +20,7 @@ import {
   vehicles,
   type ExceptionType,
   type FailReason,
+  returnPickups,
 } from '../../db/schema';
 import { AppError, forbidden, notFound } from '../../lib/errors';
 import { decryptPII } from '../../lib/crypto';
@@ -29,6 +30,7 @@ import { audit, type Actor } from '../audit/audit.service';
 import { analytics } from '../analytics/analytics.service';
 import { notify } from '../notifications/notification.service';
 import { transitionShipment } from '../shipments/transition.service';
+import { failPickupInTx, markPickedUpInTx } from '../returns/return.service';
 import { createMockPhoto } from '../storage/storage.service';
 
 function requireDriver(actor: Actor): string {
@@ -69,12 +71,13 @@ export async function getDriverRoutes(actor: Actor, date: string) {
   const out = [];
   for (const { r, v } of routeRows) {
     const stops = await db
-      .select({ st: routeStops, s: shipments, a: addresses, c: customers, b: bookings })
+      .select({ st: routeStops, s: shipments, a: addresses, c: customers, b: bookings, p: returnPickups })
       .from(routeStops)
       .innerJoin(shipments, eq(shipments.id, routeStops.shipmentId))
       .innerJoin(customers, eq(customers.id, shipments.customerId))
       .leftJoin(addresses, eq(addresses.id, shipments.addressId))
       .leftJoin(bookings, eq(bookings.id, routeStops.bookingId))
+      .leftJoin(returnPickups, eq(returnPickups.id, routeStops.returnPickupId))
       .where(and(eq(routeStops.routeId, r.id), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING', 'COMPLETED', 'FAILED'])))
       .orderBy(asc(routeStops.sequence));
     const itemRows = stops.length
@@ -92,8 +95,9 @@ export async function getDriverRoutes(actor: Actor, date: string) {
       plannedStartAt: r.plannedStartAt,
       plannedEndAt: r.plannedEndAt,
       distanceKm: r.plannedDistanceKm,
-      stops: stops.map(({ st, s, a, c, b }) => ({
+      stops: stops.map(({ st, s, a, c, b, p }) => ({
         id: st.id,
+        kind: st.kind,
         sequence: st.sequence,
         status: st.status,
         shipmentId: s.id,
@@ -106,7 +110,8 @@ export async function getDriverRoutes(actor: Actor, date: string) {
         items: itemRows.filter((i) => i.shipmentId === s.id).map((i) => `${i.name} x${i.qty}`),
         requiredWorkers: s.requiredWorkers,
         site: s.siteConditions,
-        window: b ? `${b.windowStart}-${b.windowEnd}` : '-',
+        window: b ? `${b.windowStart}-${b.windowEnd}` : p ? `${p.windowStart}-${p.windowEnd}` : '-',
+        returnReason: p?.reason ?? null,
         plannedArrivalAt: st.plannedArrivalAt,
         actualArrivalAt: st.actualArrivalAt,
         completedAt: st.completedAt,
@@ -131,6 +136,11 @@ export async function startRoute(actor: Actor, routeId: string) {
     await tx.update(routes).set({ status: 'IN_PROGRESS', actualStartedAt: now() }).where(eq(routes.id, routeId));
     const stops = await tx.select().from(routeStops).where(and(eq(routeStops.routeId, routeId), eq(routeStops.status, 'PENDING'))).orderBy(asc(routeStops.sequence));
     for (const st of stops) {
+      if (st.kind === 'PICKUP') {
+        // 회수 stop 은 상차할 물품이 없다. 순서만 고정
+        await tx.update(routeStops).set({ locked: true }).where(eq(routeStops.id, st.id));
+        continue;
+      }
       await transitionShipment(tx, st.shipmentId, 'LOADING', actor, { reason: '상차' });
       await tx.update(inventoryUnits).set({ status: 'LOADED', releasedAt: now() }).where(eq(inventoryUnits.shipmentId, st.shipmentId));
       await transitionShipment(tx, st.shipmentId, 'OUT_FOR_DELIVERY', actor, { reason: '배송 출발' });
@@ -148,7 +158,9 @@ export async function arriveStop(actor: Actor, stopId: string) {
   return getDb().transaction(async (tx) => {
     const { st } = await loadStopForActor(tx, stopId, actor);
     if (st.status !== 'PENDING') throw new AppError('CONFLICT', '대기 중인 배송지가 아닙니다.');
-    await transitionShipment(tx, st.shipmentId, 'ARRIVED', actor, { reason: '현장 도착' });
+    const [route] = await tx.select({ status: routes.status }).from(routes).where(eq(routes.id, st.routeId));
+    if (route?.status !== 'IN_PROGRESS') throw new AppError('CONFLICT', '배송 시작 후 도착 처리할 수 있습니다.');
+    if (st.kind === 'DELIVERY') await transitionShipment(tx, st.shipmentId, 'ARRIVED', actor, { reason: '현장 도착' });
     await tx.update(routeStops).set({ status: 'ARRIVED', actualArrivalAt: now() }).where(eq(routeStops.id, st.id));
     return { ok: true };
   });
@@ -158,6 +170,7 @@ export async function startInstall(actor: Actor, stopId: string) {
   return getDb().transaction(async (tx) => {
     const { st } = await loadStopForActor(tx, stopId, actor);
     if (st.status !== 'ARRIVED') throw new AppError('CONFLICT', '도착 후 설치를 시작할 수 있습니다.');
+    if (st.kind === 'PICKUP') throw new AppError('CONFLICT', '회수 stop 에는 설치 단계가 없습니다.');
     await transitionShipment(tx, st.shipmentId, 'INSTALLING', actor, { reason: '설치 시작' });
     await tx.update(routeStops).set({ status: 'INSTALLING' }).where(eq(routeStops.id, st.id));
     return { ok: true };
@@ -187,6 +200,12 @@ export async function completeStop(actor: Actor, stopId: string, input: z.infer<
     if (input.mockPhoto) photos.push((await createMockPhoto(tx, { purpose: 'DELIVERY', shipmentId: st.shipmentId, uploadedBy: actor.userId })).id);
     // 완료 증빙: 사진 1장 이상(실사진 또는 mock 사진) 필수
     if (photos.length === 0) throw new AppError('VALIDATION_ERROR', '배송 완료 사진을 1장 이상 첨부해 주세요.');
+    if (st.kind === 'PICKUP') {
+      // 회수 완료: 물품 상태 사진 + 인계자 확인. 배송 POD 와 섞지 않고 감사로그에 증빙 파일을 남긴다
+      await markPickedUpInTx(tx, actor, st.returnPickupId!, { stopId: st.id, photoFileIds: photos, receiverConfirmed: true, notes: input.notes ?? null });
+      await analytics.track('return_picked_up', { shipmentId: st.shipmentId, userId: actor.userId }, tx);
+      return { ok: true };
+    }
     const t = now();
     await transitionShipment(tx, st.shipmentId, 'DELIVERED', actor, { reason: '배송 완료' });
     await tx.update(routeStops).set({ status: 'COMPLETED', completedAt: t }).where(eq(routeStops.id, st.id));
@@ -241,6 +260,13 @@ export async function failStop(actor: Actor, stopId: string, input: z.infer<type
   return getDb().transaction(async (tx) => {
     const { st, route } = await loadStopForActor(tx, stopId, actor);
     if (!['PENDING', 'ARRIVED', 'INSTALLING'].includes(st.status)) throw new AppError('CONFLICT', '이미 처리된 배송지입니다.');
+    if (st.kind === 'PICKUP') {
+      if (route.status !== 'IN_PROGRESS') throw new AppError('CONFLICT', '배송 시작 후 실패 처리할 수 있습니다.');
+      await failPickupInTx(tx, actor, st.returnPickupId!, FAIL_REASON_LABELS[input.reason]);
+      await tx.update(routeStops).set({ failReason: input.reason, failNote: input.note ?? null }).where(eq(routeStops.id, st.id));
+      await tx.insert(shipmentExceptions).values({ shipmentId: st.shipmentId, type: FAIL_TO_EXCEPTION[input.reason], severity: 'MEDIUM', note: `반품 회수 실패: ${FAIL_REASON_LABELS[input.reason]} ${input.note ?? ''}`, createdBy: actor.userId });
+      return { ok: true };
+    }
     const [s] = await tx.select({ status: shipments.status }).from(shipments).where(eq(shipments.id, st.shipmentId));
     if (s?.status === 'ALLOCATED') throw new AppError('CONFLICT', '배송 출발 후 실패 처리할 수 있습니다.');
     await transitionShipment(tx, st.shipmentId, 'DELIVERY_FAILED', actor, { reason: FAIL_REASON_LABELS[input.reason], metadata: { failReason: input.reason } });

@@ -9,6 +9,7 @@ import {
   hubs,
   merchantProducts,
   products,
+  returnPickups,
   routeStops,
   routes,
   shipmentItems,
@@ -81,8 +82,68 @@ async function loadTeams(tx: Tx, date: string): Promise<{ teams: TeamMeta[]; war
   return { teams, warnings };
 }
 
+type StopKind = 'DELIVERY' | 'PICKUP';
+/** routing 입력 + 저장에 필요한 부가 정보 (배송/회수 공용). routing id 는 shipmentId (활성 stop 은 shipment 당 1개) */
+export type PlanItem = RoutingDelivery & { bookingId: string | null; kind: StopKind; returnPickupId: string | null; date: string };
+
+async function serviceMinutesFor(tx: Tx, s: typeof shipments.$inferSelect, kind: StopKind): Promise<number> {
+  const items = await tx
+    .select({ qty: shipmentItems.quantity, p: products })
+    .from(shipmentItems)
+    .innerJoin(merchantProducts, eq(merchantProducts.id, shipmentItems.merchantProductId))
+    .innerJoin(products, eq(products.id, merchantProducts.productId))
+    .where(eq(shipmentItems.shipmentId, s.id));
+  const r = await getSetting('routing', tx);
+  const site = s.siteConditions;
+  // 회수는 설치 작업이 없다 (해체가 필요한 경우는 현장 예외로 처리)
+  const install = kind === 'DELIVERY' && Boolean(site?.installationRequested || s.requiresInstallation);
+  return estimateServiceMinutes({
+    baseStopMinutes: r.baseStopMinutes,
+    stairsMinutesPerFloor: r.stairsMinutesPerFloor,
+    handlingMinutes: items.reduce((a, i) => a + i.p.handlingMinutes * i.qty, 0),
+    installMinutes: items.reduce((a, i) => a + i.p.installMinutes * i.qty, 0),
+    installationRequested: install,
+    floor: site?.floor ?? 1,
+    noLift: site ? !site.hasElevator || !site.elevatorUsable || site.stairsWork : false,
+  });
+}
+
+/**
+ * 반품 회수 stop → routing 입력.
+ * 적재: 회수 물품도 차량 적재 합계에 포함한다 (배송으로 비운 공간을 재사용한다고 가정하지 않는 보수적 계산).
+ */
+async function buildPickup(tx: Tx, shipmentId: string): Promise<PlanItem> {
+  const [row] = await tx
+    .select({ s: shipments, a: addresses, p: returnPickups })
+    .from(returnPickups)
+    .innerJoin(shipments, eq(shipments.id, returnPickups.shipmentId))
+    .innerJoin(addresses, eq(addresses.id, shipments.addressId))
+    .where(and(eq(returnPickups.shipmentId, shipmentId), eq(returnPickups.status, 'SCHEDULED')));
+  if (!row) throw new AppError('CONFLICT', '예정된 회수 일정이 없는 반품 건입니다.');
+  if (row.a.lat === null || row.a.lng === null) throw new AppError('CONFLICT', '회수지 좌표가 없습니다.');
+  return {
+    id: row.s.id,
+    bookingId: null,
+    kind: 'PICKUP',
+    returnPickupId: row.p.id,
+    date: row.p.pickupDate,
+    location: { lat: row.a.lat, lng: row.a.lng },
+    windowStartMin: hhmmToMinutes(row.p.windowStart),
+    windowEndMin: hhmmToMinutes(row.p.windowEnd),
+    serviceMin: await serviceMinutesFor(tx, row.s, 'PICKUP'),
+    capacityUnits: row.p.units,
+    weightKg: row.s.totalWeightKg,
+    requiredWorkers: row.s.requiredWorkers,
+    minVehicleClass: row.s.maxVehicleClass,
+  };
+}
+
+async function buildStop(tx: Tx, shipmentId: string, kind: StopKind): Promise<PlanItem> {
+  return kind === 'PICKUP' ? buildPickup(tx, shipmentId) : buildDelivery(tx, shipmentId);
+}
+
 /** shipment + 확정 예약 → routing 입력 */
-async function buildDelivery(tx: Tx, shipmentId: string): Promise<RoutingDelivery & { bookingId: string }> {
+async function buildDelivery(tx: Tx, shipmentId: string): Promise<PlanItem> {
   const [row] = await tx
     .select({ s: shipments, a: addresses, b: bookings })
     .from(shipments)
@@ -91,27 +152,13 @@ async function buildDelivery(tx: Tx, shipmentId: string): Promise<RoutingDeliver
     .where(eq(shipments.id, shipmentId));
   if (!row) throw new AppError('CONFLICT', '확정 예약 또는 주소가 없는 배송 건입니다.');
   if (row.a.lat === null || row.a.lng === null) throw new AppError('CONFLICT', '배송지 좌표가 없습니다.');
-  const items = await tx
-    .select({ qty: shipmentItems.quantity, p: products })
-    .from(shipmentItems)
-    .innerJoin(merchantProducts, eq(merchantProducts.id, shipmentItems.merchantProductId))
-    .innerJoin(products, eq(products.id, merchantProducts.productId))
-    .where(eq(shipmentItems.shipmentId, shipmentId));
-  const r = await getSetting('routing', tx);
-  const site = row.s.siteConditions;
-  const install = Boolean(site?.installationRequested || row.s.requiresInstallation);
-  const service = estimateServiceMinutes({
-    baseStopMinutes: r.baseStopMinutes,
-    stairsMinutesPerFloor: r.stairsMinutesPerFloor,
-    handlingMinutes: items.reduce((s, i) => s + i.p.handlingMinutes * i.qty, 0),
-    installMinutes: items.reduce((s, i) => s + i.p.installMinutes * i.qty, 0),
-    installationRequested: install,
-    floor: site?.floor ?? 1,
-    noLift: site ? !site.hasElevator || !site.elevatorUsable || site.stairsWork : false,
-  });
+  const service = await serviceMinutesFor(tx, row.s, 'DELIVERY');
   return {
     id: row.s.id,
     bookingId: row.b.id,
+    kind: 'DELIVERY',
+    returnPickupId: null,
+    date: row.b.deliveryDate,
     location: { lat: row.a.lat, lng: row.a.lng },
     windowStartMin: hhmmToMinutes(row.b.windowStart),
     windowEndMin: hhmmToMinutes(row.b.windowEnd),
@@ -162,10 +209,17 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
       .innerJoin(shipments, eq(shipments.id, bookings.shipmentId))
       .where(and(eq(bookings.deliveryDate, date), eq(bookings.status, 'CONFIRMED')));
     const notReady = cands.filter((c) => !['BOOKED', 'ALLOCATED'].includes(c.status) && !assignedIds.has(c.shipmentId));
-    const toAdd: Array<RoutingDelivery & { bookingId: string }> = [];
+    const toAdd: PlanItem[] = [];
     for (const c of cands.filter((c) => c.status === 'BOOKED' && !assignedIds.has(c.shipmentId))) toAdd.push(await buildDelivery(tx, c.shipmentId));
+    // 반품 회수: 해당 날짜에 예정된 회수 일정도 같은 route 에 넣는다
+    const pickupCands = await tx
+      .select({ shipmentId: returnPickups.shipmentId, code: shipments.code })
+      .from(returnPickups)
+      .innerJoin(shipments, eq(shipments.id, returnPickups.shipmentId))
+      .where(and(eq(returnPickups.pickupDate, date), eq(returnPickups.status, 'SCHEDULED'), eq(shipments.status, 'RETURN_REQUESTED')));
+    for (const p of pickupCands.filter((p) => !assignedIds.has(p.shipmentId))) toAdd.push(await buildPickup(tx, p.shipmentId));
 
-    const deliveryById = new Map<string, RoutingDelivery & { bookingId: string }>();
+    const deliveryById = new Map<string, PlanItem>();
     for (const d of toAdd) deliveryById.set(d.id, d);
     const existingInput: ExistingRouteInput[] = [];
     const lockedFlags = new Map<string, boolean>();
@@ -174,7 +228,7 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
       const stops = route ? existingStops.filter((s) => s.routeId === route.id) : [];
       const ds: Array<RoutingDelivery & { locked: boolean }> = [];
       for (const st of stops) {
-        const d = await buildDelivery(tx, st.shipmentId);
+        const d = await buildStop(tx, st.shipmentId, st.kind);
         deliveryById.set(d.id, d);
         lockedFlags.set(d.id, st.locked);
         ds.push({ ...d, locked: mode === 'plan' ? true : st.locked });
@@ -182,10 +236,10 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
       existingInput.push({ team: { ...t.team, frozen: route ? route.status !== 'PLANNED' : false }, stops: ds });
     }
     // 근무 불가 팀의 계획 route 에 있던 배송은 다른 팀에 재삽입 시도
-    const orphans: Array<RoutingDelivery & { bookingId: string }> = [];
+    const orphans: PlanItem[] = [];
     for (const r of existingRoutes.filter((r) => r.status === 'PLANNED' && !teams.some((t) => t.team.key === r.teamId))) {
       for (const st of existingStops.filter((s) => s.routeId === r.id)) {
-        const d = await buildDelivery(tx, st.shipmentId);
+        const d = await buildStop(tx, st.shipmentId, st.kind);
         deliveryById.set(d.id, d);
         orphans.push(d);
       }
@@ -241,6 +295,8 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
           routeId: route!.id,
           shipmentId: d.id,
           bookingId: d.bookingId,
+          kind: d.kind,
+          returnPickupId: d.returnPickupId,
           sequence: seq++,
           locked: lockedFlags.get(d.id) ?? false,
           plannedArrivalAt: seoulDateTime(date, minutesToHhmm(st.arrivalMin)),
@@ -253,7 +309,12 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
       }
     }
     const newlyAllocated: string[] = [];
+    let pickupsPlaced = 0;
     for (const d of toAdd) {
+      if (d.kind === 'PICKUP') {
+        if (placed.has(d.id)) pickupsPlaced++;
+        continue; // 회수 건은 배송 상태(ALLOCATED)로 바꾸지 않는다
+      }
       if (placed.has(d.id)) {
         await transitionShipment(tx, d.id, 'ALLOCATED', SYSTEM_ACTOR, { reason: `자동 배차(${mode})` });
         newlyAllocated.push(d.id);
@@ -270,13 +331,17 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
       const [st] = await tx.select().from(routeStops).where(and(eq(routeStops.shipmentId, id), eq(routeStops.status, 'PENDING')));
       await notify(tx, 'DRIVER_ASSIGNED', { shipmentId: id, vars: { eta: st?.plannedArrivalAt ? new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false }).format(st.plannedArrivalAt) : null } });
     }
-    const unassigned = result.unassigned.map((u) => ({ ...u, code: cands.find((c) => c.shipmentId === u.deliveryId)?.code ?? u.deliveryId }));
-    await audit(tx, actor, `dispatch.${mode}`, 'dispatch', date, { allocated: newlyAllocated.length, unassigned: unassigned.length, warnings });
+    const unassigned = result.unassigned.map((u) => {
+      const pickup = pickupCands.find((p) => p.shipmentId === u.deliveryId);
+      return { ...u, kind: (pickup ? 'PICKUP' : 'DELIVERY') as StopKind, code: cands.find((c) => c.shipmentId === u.deliveryId)?.code ?? pickup?.code ?? u.deliveryId };
+    });
+    await audit(tx, actor, `dispatch.${mode}`, 'dispatch', date, { allocated: newlyAllocated.length, pickups: pickupsPlaced, unassigned: unassigned.length, warnings });
     return {
       date,
       mode,
       engine: usedEngine,
       allocated: newlyAllocated.length,
+      pickups: pickupsPlaced,
       routes: result.routes.length,
       unassigned,
       notReady: notReady.map((n) => ({ shipmentId: n.shipmentId, code: n.code, status: n.status, reason: '거점 미입고/미검수 (입고 전 예약)' })),
@@ -302,7 +367,7 @@ export async function recomputeRouteTimings(tx: Tx, routeId: string): Promise<{ 
   const team = teams.find((t) => t.team.key === route.teamId);
   if (!team) return { violations: ['팀 근무 정보 없음'] };
   const ds = [];
-  for (const st of stops) ds.push(await buildDelivery(tx, st.shipmentId));
+  for (const st of stops) ds.push(await buildStop(tx, st.shipmentId, st.kind));
   const matrix = await buildMatrix(tx, [team.team.depot, ...ds.map((d) => d.location)]);
   const sim = simulateRoute(team.team, ds, matrix);
   for (let i = 0; i < stops.length; i++) {
@@ -345,12 +410,18 @@ async function assignInTx(tx: Tx, actor: Actor, shipmentId: string, teamId: stri
   {
     const [s] = await tx.select().from(shipments).where(eq(shipments.id, shipmentId)).for('update');
     if (!s) throw notFound('배송 건');
-    if (s.status !== 'BOOKED') throw new AppError('CONFLICT', `배차 가능한 상태가 아닙니다 (${s.status}). 거점 보관 + 예약 확정 건만 배차할 수 있습니다.`);
+    // 반품 요청 상태 + 예정된 회수 일정 → 회수 stop 으로 배정
+    const isPickup = s.status === 'RETURN_REQUESTED';
+    if (!isPickup && s.status !== 'BOOKED') throw new AppError('CONFLICT', `배차 가능한 상태가 아닙니다 (${s.status}). 거점 보관 + 예약 확정 건만 배차할 수 있습니다.`);
+    const [active] = await tx
+      .select({ id: routeStops.id })
+      .from(routeStops)
+      .where(and(eq(routeStops.shipmentId, shipmentId), inArray(routeStops.status, ACTIVE_STOP)));
+    if (active) throw new AppError('CONFLICT', '이미 배차된 건입니다.');
     const [team] = await tx.select().from(deliveryTeams).where(eq(deliveryTeams.id, teamId));
     if (!team) throw notFound('배송팀');
-    const d = await buildDelivery(tx, shipmentId);
-    const [b] = await tx.select().from(bookings).where(eq(bookings.id, d.bookingId));
-    if (b!.deliveryDate !== team.date) throw new AppError('CONFLICT', `예약일(${b!.deliveryDate})과 팀 근무일(${team.date})이 다릅니다.`);
+    const d = isPickup ? await buildPickup(tx, shipmentId) : await buildDelivery(tx, shipmentId);
+    if (d.date !== team.date) throw new AppError('CONFLICT', `${isPickup ? '회수일' : '예약일'}(${d.date})과 팀 근무일(${team.date})이 다릅니다.`);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'dispatch:' + team.date}))`);
     const { teams } = await loadTeams(tx, team.date);
     const meta = teams.find((t) => t.team.key === teamId);
@@ -365,7 +436,7 @@ async function assignInTx(tx: Tx, actor: Actor, shipmentId: string, teamId: stri
           .orderBy(asc(routeStops.sequence))
       : [];
     const ds = [];
-    for (const st of stops) ds.push(await buildDelivery(tx, st.shipmentId));
+    for (const st of stops) ds.push(await buildStop(tx, st.shipmentId, st.kind));
     const matrix = await buildMatrix(tx, [meta.team.depot, d.location, ...ds.map((x) => x.location)]);
     const baseline = simulateRoute(meta.team, ds, matrix);
     // 출발한 route 는 이미 진행 중인 stop 앞에는 삽입하지 않음
@@ -393,14 +464,16 @@ async function assignInTx(tx: Tx, actor: Actor, shipmentId: string, teamId: stri
       routeId: route!.id,
       shipmentId,
       bookingId: d.bookingId,
+      kind: d.kind,
+      returnPickupId: d.returnPickupId,
       sequence: seq,
       locked: true, // 수동 배정은 replan 시 고정
       feasibilityWarning: best ? null : `강제 배정: ${lastViolations.join(', ')}`,
     });
-    await transitionShipment(tx, shipmentId, 'ALLOCATED', actor, { reason: `수동 배차 → ${team.name}`, metadata: { forced: !best } });
+    if (!isPickup) await transitionShipment(tx, shipmentId, 'ALLOCATED', actor, { reason: `수동 배차 → ${team.name}`, metadata: { forced: !best } });
     const { violations } = await recomputeRouteTimings(tx, route!.id);
-    await audit(tx, actor, 'dispatch.assign', 'route', route!.id, { shipmentId, teamId, forced: !best });
-    await notify(tx, 'DRIVER_ASSIGNED', { shipmentId });
+    await audit(tx, actor, 'dispatch.assign', 'route', route!.id, { shipmentId, teamId, kind: d.kind, forced: !best });
+    if (!isPickup) await notify(tx, 'DRIVER_ASSIGNED', { shipmentId });
     return { routeId: route!.id, forced: !best, violations };
   }
 }
@@ -416,10 +489,12 @@ export async function transferStop(actor: Actor, stopId: string, teamId: string,
     if (st.status !== 'PENDING') throw new AppError('CONFLICT', '대기 중인 stop 만 다른 팀으로 옮길 수 있습니다.');
     const [route] = await tx.select().from(routes).where(eq(routes.id, st.routeId));
     if (route!.teamId === teamId) return { routeId: route!.id, forced: false, violations: [] as string[], unchanged: true };
-    const [s] = await tx.select().from(shipments).where(eq(shipments.id, st.shipmentId));
-    if (s?.status !== 'ALLOCATED') throw new AppError('CONFLICT', '이미 출발한 배송은 옮길 수 없습니다.');
+    if (st.kind === 'DELIVERY') {
+      const [s] = await tx.select().from(shipments).where(eq(shipments.id, st.shipmentId));
+      if (s?.status !== 'ALLOCATED') throw new AppError('CONFLICT', '이미 출발한 배송은 옮길 수 없습니다.');
+    }
     await tx.delete(routeStops).where(eq(routeStops.id, st.id));
-    await transitionShipment(tx, st.shipmentId, 'BOOKED', actor, { reason: '드래그앤드롭 팀 변경 (해제)' });
+    if (st.kind === 'DELIVERY') await transitionShipment(tx, st.shipmentId, 'BOOKED', actor, { reason: '드래그앤드롭 팀 변경 (해제)' });
     await recomputeRouteTimings(tx, route!.id);
     const r = await assignInTx(tx, actor, st.shipmentId, teamId, force);
     await audit(tx, actor, 'dispatch.transfer', 'route_stop', st.id, { shipmentId: st.shipmentId, fromRouteId: route!.id, toTeamId: teamId, forced: r.forced });
@@ -457,10 +532,12 @@ export async function unassignStop(actor: Actor, stopId: string) {
     if (!st) throw notFound('stop');
     if (st.status !== 'PENDING') throw new AppError('CONFLICT', '진행 중이거나 완료된 stop 은 해제할 수 없습니다.');
     const [route] = await tx.select().from(routes).where(eq(routes.id, st.routeId));
-    const [s] = await tx.select().from(shipments).where(eq(shipments.id, st.shipmentId));
-    if (s?.status !== 'ALLOCATED') throw new AppError('CONFLICT', '이미 출발한 배송은 해제할 수 없습니다.');
+    if (st.kind === 'DELIVERY') {
+      const [s] = await tx.select().from(shipments).where(eq(shipments.id, st.shipmentId));
+      if (s?.status !== 'ALLOCATED') throw new AppError('CONFLICT', '이미 출발한 배송은 해제할 수 없습니다.');
+    }
     await tx.delete(routeStops).where(eq(routeStops.id, st.id));
-    await transitionShipment(tx, st.shipmentId, 'BOOKED', actor, { reason: '수동 배차 해제' });
+    if (st.kind === 'DELIVERY') await transitionShipment(tx, st.shipmentId, 'BOOKED', actor, { reason: '수동 배차 해제' });
     await recomputeRouteTimings(tx, route!.id);
     await audit(tx, actor, 'dispatch.unassign', 'route_stop', st.id, { shipmentId: st.shipmentId });
     return { ok: true };
@@ -517,11 +594,24 @@ export async function getDispatchBoard(date: string) {
   const routeRows = await db.select().from(routes).where(eq(routes.date, date));
   const stopRows = routeRows.length
     ? await db
-        .select({ st: routeStops, code: shipments.code, sStatus: shipments.status, units: shipments.totalCapacityUnits, workers: shipments.requiredWorkers, district: addresses.district, ws: bookings.windowStart, we: bookings.windowEnd })
+        .select({
+          st: routeStops,
+          code: shipments.code,
+          sStatus: shipments.status,
+          units: shipments.totalCapacityUnits,
+          workers: shipments.requiredWorkers,
+          district: addresses.district,
+          ws: bookings.windowStart,
+          we: bookings.windowEnd,
+          pws: returnPickups.windowStart,
+          pwe: returnPickups.windowEnd,
+          pUnits: returnPickups.units,
+        })
         .from(routeStops)
         .innerJoin(shipments, eq(shipments.id, routeStops.shipmentId))
         .leftJoin(addresses, eq(addresses.id, shipments.addressId))
         .leftJoin(bookings, eq(bookings.id, routeStops.bookingId))
+        .leftJoin(returnPickups, eq(returnPickups.id, routeStops.returnPickupId))
         .where(and(inArray(routeStops.routeId, routeRows.map((r) => r.id)), notInArray(routeStops.status, ['REMOVED'])))
         .orderBy(asc(routeStops.sequence))
     : [];
@@ -557,7 +647,7 @@ export async function getDispatchBoard(date: string) {
         maxUnits: t.v.maxCapacityUnits,
         maxWeightKg: t.v.maxWeightKg,
         shift: t.shift ? `${t.shift.startTime}-${t.shift.endTime}` : null,
-        usedUnits: stops.filter((s) => s.st.status !== 'FAILED').reduce((a, s) => a + s.units, 0),
+        usedUnits: stops.filter((s) => s.st.status !== 'FAILED').reduce((a, s) => a + (s.pUnits ?? s.units), 0),
         route: route
           ? {
               id: route.id,
@@ -570,14 +660,15 @@ export async function getDispatchBoard(date: string) {
                 sequence: s.st.sequence,
                 shipmentId: s.st.shipmentId,
                 code: s.code,
+                kind: s.st.kind,
                 status: s.st.status,
                 shipmentStatus: s.sStatus,
                 locked: s.st.locked,
                 plannedArrivalAt: s.st.plannedArrivalAt,
                 actualArrivalAt: s.st.actualArrivalAt,
-                window: s.ws ? `${s.ws}-${s.we}` : '-',
+                window: s.ws ? `${s.ws}-${s.we}` : s.pws ? `${s.pws}-${s.pwe}` : '-',
                 district: s.district,
-                units: s.units,
+                units: s.pUnits ?? s.units,
                 workers: s.workers,
                 warning: s.st.feasibilityWarning,
               })),

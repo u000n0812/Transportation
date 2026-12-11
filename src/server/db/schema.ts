@@ -10,6 +10,7 @@
  */
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   bigserial,
   boolean,
   check,
@@ -80,6 +81,8 @@ export const bookingStatusEnum = pgEnum('booking_status', ['PENDING_PAYMENT', 'C
 export const paymentStatusEnum = pgEnum('payment_status', ['READY', 'CONFIRMED', 'FAILED', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED']);
 export const routeStatusEnum = pgEnum('route_status', ['PLANNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']);
 export const stopStatusEnum = pgEnum('stop_status', ['PENDING', 'ARRIVED', 'INSTALLING', 'COMPLETED', 'FAILED', 'REMOVED']);
+/** route stop 종류: 배송 / 반품 회수 */
+export const stopKindEnum = pgEnum('stop_kind', ['DELIVERY', 'PICKUP']);
 export const failReasonEnum = pgEnum('fail_reason', [
   'CUSTOMER_ABSENT',
   'ACCESS_PROBLEM',
@@ -749,6 +752,9 @@ export const routeStops = pgTable(
       .notNull()
       .references(() => shipments.id),
     bookingId: uuid('booking_id').references(() => bookings.id),
+    kind: stopKindEnum('kind').notNull().default('DELIVERY'),
+    /** kind=PICKUP 일 때 회수 일정 */
+    returnPickupId: uuid('return_pickup_id').references((): AnyPgColumn => returnPickups.id),
     sequence: integer('sequence').notNull(),
     status: stopStatusEnum('status').notNull().default('PENDING'),
     /** 운영자가 고정한 stop. replan 시 이동하지 않음 */
@@ -769,6 +775,7 @@ export const routeStops = pgTable(
     uniqueIndex('route_stops_active_shipment_uq')
       .on(t.shipmentId)
       .where(sql`status IN ('PENDING','ARRIVED','INSTALLING')`),
+    check('route_stops_pickup_ref_ck', sql`${t.kind} = 'DELIVERY' OR ${t.returnPickupId} IS NOT NULL`),
   ],
 );
 

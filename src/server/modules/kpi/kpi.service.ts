@@ -101,13 +101,13 @@ export async function getKpis(from: string = addDays(seoulDate(), -30), to: stri
            count(*) FILTER (WHERE rs.status='FAILED' AND rs.fail_reason IN ('ACCESS_PROBLEM','VEHICLE_ACCESS','INSTALLATION_IMPOSSIBLE'))::int AS access_fail,
            count(*) FILTER (WHERE rs.status IN ('COMPLETED','FAILED'))::int AS attempted
     FROM route_stops rs JOIN routes r ON r.id = rs.route_id LEFT JOIN bookings b ON b.id = rs.booking_id
-    WHERE r.date BETWEEN ${from}::date AND ${to}::date`);
+    WHERE r.date BETWEEN ${from}::date AND ${to}::date AND rs.kind = 'DELIVERY'`);
 
   const [attempts] = await q<Record<string, unknown>>(sql`
     WITH per AS (
       SELECT rs.shipment_id, count(*) FILTER (WHERE rs.status IN ('COMPLETED','FAILED')) AS tries,
              bool_or(rs.status='COMPLETED') AS ok, min(rs.status::text) FILTER (WHERE rs.status IN ('COMPLETED','FAILED')) AS first
-      FROM route_stops rs JOIN routes r ON r.id = rs.route_id WHERE r.date BETWEEN ${from}::date AND ${to}::date GROUP BY rs.shipment_id)
+      FROM route_stops rs JOIN routes r ON r.id = rs.route_id WHERE r.date BETWEEN ${from}::date AND ${to}::date AND rs.kind = 'DELIVERY' GROUP BY rs.shipment_id)
     SELECT count(*) FILTER (WHERE tries > 0)::int AS shipments,
            count(*) FILTER (WHERE tries = 1 AND ok)::int AS first_ok,
            count(*) FILTER (WHERE tries > 1)::int AS redelivered FROM per`);

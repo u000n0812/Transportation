@@ -1,11 +1,13 @@
 # BigSlot MVP — 운영 이미지 예시 (배포 credential 없이 로컬 검증용)
 # 빌드: docker build -t bigslot .
-FROM node:22-bookworm-slim AS deps
+# Docker Hub rate limit 시 공식 미러 사용: --build-arg NODE_IMAGE=public.ecr.aws/docker/library/node:22-bookworm-slim
+ARG NODE_IMAGE=node:22-bookworm-slim
+FROM ${NODE_IMAGE} AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM node:22-bookworm-slim AS build
+FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -13,7 +15,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
 # 마이그레이션/seed/jobs 용 (tsx + drizzle 마이그레이션 파일 포함)
-FROM node:22-bookworm-slim AS tools
+FROM ${NODE_IMAGE} AS tools
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json ./
@@ -22,7 +24,7 @@ COPY scripts ./scripts
 COPY src ./src
 CMD ["npx", "tsx", "scripts/migrate.ts"]
 
-FROM node:22-bookworm-slim AS runner
+FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 RUN groupadd -r app && useradd -r -g app app && mkdir -p storage/uploads && chown -R app:app storage

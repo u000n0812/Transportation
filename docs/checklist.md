@@ -23,20 +23,19 @@
 | 보안 | CUSTOMER → admin API 403, DRIVER의 판매사 주문 수정 403, MERCHANT A ↔ B 격리, 타 토큰 404, CSRF(교차 Origin 403), 422 검증, 로그에 전화번호 평문 없음 | S |
 | 운영 | `/api/health`, Dockerfile, docker-compose(문법 검증), `.env.example`, 배포 가이드 | M |
 | 경로 최적화 | OR-Tools VRPTW worker, 결과 재검증, 실패/타임아웃 시 휴리스틱 fallback | U, I |
-| 드래그앤드롭 배차 | 팀 배정, 팀 간 원자적 이동(실패 시 원복), 순서 변경, 위반 시 확인 후 force | I, M |
-| 기사 실시간 위치 | live 모드 + 동의 + 진행 중 route에서만 60초 간격 전송, 일시정지 | I(API), M |
+| 드래그앤드롭 배차 | 팀 배정, 팀 간 원자적 이동(실패 시 원복), 순서 변경, 위반 시 확인 후 force | I, E |
+| 기사 실시간 위치 | live 모드 + 동의 + 진행 중 route에서만 60초 간격 전송, 일시정지 | I(API), E(테스트 서버 live + mock 좌표) |
 | 월 정산 | 초안 → 확정 → 청구, 재계산, 판매사 격리(초안 비공개), PII 없는 CSV, 월초 자동 초안 | I, E |
 | 반품 회수 | 요청, 회수 슬롯 예약(capacity 공유), 취소 시 반환, 회수 → 인계, 일반 전이로 RETURN_* 금지 | I, E |
+| 회수 배차 | 회수 stop(kind=PICKUP) 자동 계획/수동/드래그앤드롭 배정, 취소 시 stop 제거, 기사 도착 → 회수 완료(RETURNING), 회수 실패 시 일정 취소·capacity 반환, KPI 배송 지표에서 제외 | I, E |
 | 분산 rate limit | PostgreSQL 버킷(원자적 upsert, 동시 요청 정확성), DB 오류 시 메모리 fallback | I |
 | DB job queue | SKIP LOCKED claim, 재시도 백오프, dedupe, stale 복구, 상주 worker | U, I |
-| 관리자 보안 | TOTP 2FA(RFC 6238 벡터, 재사용 차단), 2FA 필수 시 등록 강제, 콘솔 IP allowlist | U, I |
+| 관리자 보안 | TOTP 2FA(RFC 6238 벡터, 재사용 차단, 서버 생성 QR), 2FA 필수 시 등록 강제, 콘솔 IP allowlist, 신뢰 프록시 기준 클라이언트 IP 추출 | U, I, E |
 
 ## MVP 제외 범위 (AA)
 - 실제 지도, PG, 알림톡/SMS, S3 연동(인터페이스와 mock만 구현)
 - 고객용 실시간 GPS 지도 표시(위치 전송/저장은 구현, live 사용은 ADR-005 법률 검토 후)
 - 세금계산서 발행, 실제 청구/수납 연동(정산서 생성·확정·CSV까지만)
-- 회수 stop의 경로 엔진 포함(회수 일정 예약까지만, 배차는 수동)
-- TOTP 등록용 QR 이미지(otpauth URI와 비밀키 텍스트로 등록)
 - 다거점·다지역, 다국어, 네이티브 앱, 오프라인 모드
 - 고객 본인인증, 결제수단 저장
 - Redis 기반 rate limit/queue(현재는 PostgreSQL 기반)

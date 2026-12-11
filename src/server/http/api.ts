@@ -7,6 +7,7 @@ import { rateLimitHit } from '../auth/rate-limit';
 import { assertConsoleIp, mfaEnrollmentRequired } from '../auth/admin-security';
 import type { Role } from '../db/schema';
 import type { Actor } from '../modules/audit/audit.service';
+import { clientIpFromHeaders } from '../lib/client-ip';
 
 /** 일관된 API 응답 형식 */
 export type ApiSuccess<T> = { ok: true; data: T };
@@ -31,7 +32,7 @@ export function jsonError(err: unknown): Response {
 }
 
 export function clientIp(req: Request): string | null {
-  return req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? req.headers.get('x-real-ip') ?? null;
+  return clientIpFromHeaders(req.headers);
 }
 
 /**

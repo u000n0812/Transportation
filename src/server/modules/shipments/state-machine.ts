@@ -50,7 +50,8 @@ export const TRANSITION_RULES: Rule[] = [
   { from: ['ARRIVED', 'INSTALLING'], to: 'DELIVERED', roles: FIELD },
   { from: ['DELIVERY_FAILED'], to: 'BOOKING_AVAILABLE', roles: OPS, note: '거점 재입고 후 재배송 예약' },
   { from: ['DELIVERY_FAILED', 'DELIVERED', 'INSPECTED_DAMAGED', 'STORED', 'BOOKING_AVAILABLE', 'BOOKED', 'CLAIM_RESOLVED'], to: 'RETURN_REQUESTED', roles: ['ROLE_ADMIN', 'ROLE_MERCHANT'] },
-  { from: ['RETURN_REQUESTED'], to: 'RETURNING', roles: OPS },
+  // 고객 현장 회수는 배차된 기사가 완료 처리할 수 있다 (route stop kind=PICKUP)
+  { from: ['RETURN_REQUESTED'], to: 'RETURNING', roles: [...OPS, 'ROLE_DRIVER', 'ROLE_INSTALLER'] },
   { from: ['RETURNING'], to: 'RETURNED', roles: OPS },
   { from: ['CREATED', 'INBOUND_PENDING', 'INBOUND_CONFIRMED'], to: 'CANCELLED', roles: ['ROLE_MERCHANT', 'ROLE_ADMIN'] },
   { from: ['DELIVERED'], to: 'CLAIM_OPEN', roles: ['SYSTEM', 'ROLE_ADMIN', 'ROLE_MERCHANT', 'ROLE_DRIVER', 'ROLE_SUPPORT', ...CUSTOMER] },

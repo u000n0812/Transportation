@@ -11,6 +11,7 @@ import { assignShipmentToTeam, getDispatchBoard, planRoutes, reorderStop, transf
 import { rateLimitHit, purgeExpiredRateLimitBuckets } from '@/server/auth/rate-limit';
 import { claimNext, enqueue, runOne, scheduleRecurring } from '@/server/modules/jobs/queue';
 import { beginMfaSetup, enableMfa } from '@/server/auth/admin-security';
+import { arriveStop, completeStop, failStop, startInstall } from '@/server/modules/driver/driver.service';
 import { currentStep, totpAt } from '@/server/auth/totp';
 import { actorFromUser, login } from '@/server/auth/session';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
@@ -249,7 +250,9 @@ describe('관리자 보안: 2단계 인증 + IP 허용 목록', () => {
     const u = await newAdmin();
     const r0 = await login(u.email, PASSWORD, '127.0.0.1');
     const actor = actorFromUser(r0.user);
-    const { secret } = await beginMfaSetup(actor);
+    const { secret, qrDataUrl } = await beginMfaSetup(actor);
+    expect(qrDataUrl.startsWith('data:image/svg+xml;base64,')).toBe(true);
+    expect(Buffer.from(qrDataUrl.split(',')[1]!, 'base64').toString()).toContain('<svg');
     await enableMfa(actor, totpAt(secret, currentStep()));
     await expect(login(u.email, PASSWORD, '127.0.0.1')).rejects.toMatchObject({ code: 'MFA_REQUIRED' });
     const viaApi = await call(loginRoute, { body: { email: u.email, password: PASSWORD } });
@@ -290,3 +293,73 @@ describe('관리자 보안: 2단계 인증 + IP 허용 목록', () => {
   });
 });
 
+
+describe('반품 회수 배차 (route stop kind=PICKUP)', () => {
+  const db = () => getDb();
+  async function scheduledPickup() {
+    const d = await deliveredShipment(new Date().toISOString());
+    await requestReturn(merchant.actor, d.shipmentId, '단순 변심');
+    const { slots } = await listReturnPickupSlots(admin.actor, d.shipmentId);
+    const slot = slots.find((s) => s.fits)!;
+    expect(slot).toBeDefined();
+    const pickup = await scheduleReturnPickup(admin.actor, d.shipmentId, slot.id);
+    return { ...d, pickup, slot };
+  }
+  const activeStop = async (pickupId: string) =>
+    (await db().select().from(routeStops).where(and(eq(routeStops.returnPickupId, pickupId), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING']))))[0];
+  const shipmentStatus = async (id: string) => (await db().select({ s: shipments.status }).from(shipments).where(eq(shipments.id, id)))[0]!.s;
+  const proof = { receiverName: '인계자', receiverConfirmed: true as const, photoFileIds: [], installationCompleted: false };
+
+  it('자동 계획에 회수 stop 이 포함되고, 기사가 도착 → 회수 완료하면 RETURNING', async () => {
+    const x = await scheduledPickup();
+    const plan = await planRoutes(admin.actor, x.pickup.pickupDate, 'plan');
+    const st = await activeStop(x.pickup.id);
+    expect(st, JSON.stringify(plan.unassigned)).toBeDefined();
+    expect(st!.kind).toBe('PICKUP');
+    expect(st!.bookingId).toBeNull();
+    expect(plan.pickups).toBeGreaterThanOrEqual(1);
+    expect(await shipmentStatus(x.shipmentId)).toBe('RETURN_REQUESTED'); // 회수 건은 배송 상태로 바뀌지 않는다
+
+    const board = await getDispatchBoard(x.pickup.pickupDate);
+    const bs = board.teams.flatMap((t) => t.route?.stops ?? []).find((s) => s.id === st!.id)!;
+    expect(bs.kind).toBe('PICKUP');
+    expect(bs.window).toBe(`${x.pickup.windowStart}-${x.pickup.windowEnd}`);
+
+    await expect(arriveStop(admin.actor, st!.id)).rejects.toMatchObject({ code: 'CONFLICT' }); // 배송 시작 전
+    await db().update(routes).set({ status: 'IN_PROGRESS' }).where(eq(routes.id, st!.routeId));
+    await arriveStop(admin.actor, st!.id);
+    expect(await shipmentStatus(x.shipmentId)).toBe('RETURN_REQUESTED');
+    await expect(startInstall(admin.actor, st!.id)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(completeStop(admin.actor, st!.id, { ...proof, mockPhoto: false })).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await completeStop(admin.actor, st!.id, { ...proof, mockPhoto: true });
+    expect(await shipmentStatus(x.shipmentId)).toBe('RETURNING');
+    const [pk] = await db().select().from(returnPickups).where(eq(returnPickups.id, x.pickup.id));
+    expect(pk!.status).toBe('PICKED_UP');
+    const [done] = await db().select().from(routeStops).where(eq(routeStops.id, st!.id));
+    expect(done!.status).toBe('COMPLETED');
+  });
+
+  it('수동 배정 → 일정 취소 시 stop 제거, 재배정 후 기사 회수 실패 시 일정 취소 + capacity 반환', async () => {
+    const x = await scheduledPickup();
+    const [team] = await db().select().from(deliveryTeams).where(eq(deliveryTeams.date, x.pickup.pickupDate)).limit(1);
+    await assignShipmentToTeam(admin.actor, x.shipmentId, team!.id, true);
+    expect((await activeStop(x.pickup.id))?.kind).toBe('PICKUP');
+    await expect(assignShipmentToTeam(admin.actor, x.shipmentId, team!.id, true)).rejects.toMatchObject({ code: 'CONFLICT' }); // 중복 배정 불가
+
+    await cancelReturnPickup(admin.actor, x.pickup.id);
+    expect(await activeStop(x.pickup.id)).toBeUndefined();
+
+    const before = await slotRow(x.slot.id);
+    const p2 = await scheduleReturnPickup(admin.actor, x.shipmentId, x.slot.id);
+    await assignShipmentToTeam(admin.actor, x.shipmentId, team!.id, true);
+    const st = (await activeStop(p2.id))!;
+    await db().update(routes).set({ status: 'IN_PROGRESS' }).where(eq(routes.id, st.routeId));
+    await failStop(admin.actor, st.id, { reason: 'CUSTOMER_ABSENT', note: null });
+    const [pk] = await db().select().from(returnPickups).where(eq(returnPickups.id, p2.id));
+    expect(pk!.status).toBe('CANCELLED');
+    expect((await slotRow(x.slot.id)).reservedUnits).toBe(before.reservedUnits);
+    expect(await shipmentStatus(x.shipmentId)).toBe('RETURN_REQUESTED'); // 운영자가 새 일정을 잡을 수 있다
+    const [failed] = await db().select().from(routeStops).where(eq(routeStops.id, st.id));
+    expect(failed!.status).toBe('FAILED');
+  });
+});
