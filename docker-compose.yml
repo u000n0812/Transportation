@@ -43,6 +43,16 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
 
+  worker:
+    profiles: ["app"]
+    build: { context: ., target: tools }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://bigslot:bigslot@db:5432/bigslot
+    command: ["npx", "tsx", "scripts/worker.ts"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
 volumes:
   pgdata:
   uploads:

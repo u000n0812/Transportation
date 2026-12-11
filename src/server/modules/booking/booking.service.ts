@@ -281,6 +281,31 @@ export type SlotView = {
 };
 
 /** 예약 가능 날짜/시간대: 입고상태 + capacity + 서비스지역 + 차량 + 인력 조건을 모두 만족하는 슬롯만 선택 가능 */
+/**
+ * 기간 내 (필요 인원 + 적재 가능 차량 + 시간대를 근무로 커버) 팀 존재 여부 판정기.
+ * 배송 예약과 반품 회수 일정에서 공통으로 사용한다 (가짜 가용성 방지).
+ */
+export async function loadTeamCoverage(
+  db: DbOrTx,
+  s: { requiredWorkers: number; totalCapacityUnits: number; totalWeightKg: number; maxVehicleClass: 'VAN' | 'TRUCK_1T' | 'TRUCK_2_5T' },
+  from: string,
+  to: string,
+): Promise<(date: string, windowStart: string, windowEnd: string) => boolean> {
+  const rank = { VAN: 1, TRUCK_1T: 2, TRUCK_2_5T: 3 } as const;
+  const teamRows = await db
+    .select({ date: deliveryTeams.date, a: deliveryTeams.assistantDriverId, i: deliveryTeams.installerDriverId, v: vehicles, start: driverShifts.startTime, end: driverShifts.endTime, maxMin: drivers.maxWorkMinutes, dActive: drivers.active })
+    .from(deliveryTeams)
+    .innerJoin(vehicles, eq(vehicles.id, deliveryTeams.vehicleId))
+    .innerJoin(drivers, eq(drivers.id, deliveryTeams.driverId))
+    .innerJoin(driverShifts, and(eq(driverShifts.driverId, deliveryTeams.driverId), eq(driverShifts.date, deliveryTeams.date)))
+    .where(and(eq(deliveryTeams.active, true), between(deliveryTeams.date, from, to)));
+  const capableTeams = teamRows
+    .filter((t) => t.dActive && t.v.active && 1 + (t.a ? 1 : 0) + (t.i ? 1 : 0) >= s.requiredWorkers)
+    .filter((t) => t.v.maxCapacityUnits >= s.totalCapacityUnits && t.v.maxWeightKg >= s.totalWeightKg && rank[t.v.vehicleType] >= rank[s.maxVehicleClass])
+    .map((t) => ({ date: t.date, startMin: hhmmToMinutes(t.start), endMin: Math.min(hhmmToMinutes(t.end), hhmmToMinutes(t.start) + t.maxMin) }));
+  return (date, ws, we) => capableTeams.some((t) => t.date === date && t.startMin <= hhmmToMinutes(ws) && t.endMin >= hhmmToMinutes(we));
+}
+
 export async function listAvailableSlots(access: CustomerAccess, user: SessionUser | null) {
   const db = getDb();
   const { shipment: s } = await resolveCustomerAccess(db, access, user);
@@ -309,18 +334,7 @@ export async function listAvailableSlots(access: CustomerAccess, user: SessionUs
 
   // 인력/차량 가능성: 해당 날짜에 (필요 인원 충족 + 적재 가능 차량 + 시간대를 근무로 커버하는) 팀이 있어야 한다.
   // 실제로 지킬 수 없는 시간대를 노출하지 않기 위한 검사 (제품 원칙)
-  const teamRows = await db
-    .select({ date: deliveryTeams.date, a: deliveryTeams.assistantDriverId, i: deliveryTeams.installerDriverId, v: vehicles, start: driverShifts.startTime, end: driverShifts.endTime, maxMin: drivers.maxWorkMinutes, dActive: drivers.active })
-    .from(deliveryTeams)
-    .innerJoin(vehicles, eq(vehicles.id, deliveryTeams.vehicleId))
-    .innerJoin(drivers, eq(drivers.id, deliveryTeams.driverId))
-    .innerJoin(driverShifts, and(eq(driverShifts.driverId, deliveryTeams.driverId), eq(driverShifts.date, deliveryTeams.date)))
-    .where(and(eq(deliveryTeams.active, true), between(deliveryTeams.date, bookability.earliestDate, horizonEnd)));
-  const capableTeams = teamRows
-    .filter((t) => t.dActive && t.v.active && 1 + (t.a ? 1 : 0) + (t.i ? 1 : 0) >= s.requiredWorkers)
-    .filter((t) => t.v.maxCapacityUnits >= s.totalCapacityUnits && t.v.maxWeightKg >= s.totalWeightKg && rank[t.v.vehicleType] >= rank[s.maxVehicleClass])
-    .map((t) => ({ date: t.date, startMin: hhmmToMinutes(t.start), endMin: Math.min(hhmmToMinutes(t.end), hhmmToMinutes(t.start) + t.maxMin) }));
-  const teamCovers = (date: string, ws: string, we: string) => capableTeams.some((t) => t.date === date && t.startMin <= hhmmToMinutes(ws) && t.endMin >= hhmmToMinutes(we));
+  const teamCovers = await loadTeamCoverage(db, s, bookability.earliestDate, horizonEnd);
 
   const rules = await loadPricingRules(db);
   const slots: SlotView[] = rows.map((r) => {

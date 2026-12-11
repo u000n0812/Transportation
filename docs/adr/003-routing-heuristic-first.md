@@ -11,8 +11,11 @@
   - 시간창, 차량 적재, 설치 스킬, 근무시간을 검사합니다.
   - 고정(locked) stop은 유지합니다.
   - 배치할 수 없는 stop은 사유와 함께 미배정으로 반환합니다.
-- `OrToolsRoutingEngine`은 stub입니다. `ROUTING_PROVIDER=ortools`이면 명시적 에러를 냅니다.
+- `ORToolsRoutingEngine`(구현됨, 선택):
+  - Python worker(`workers/ortools/solve.py`)에 JSON(stdin)으로 VRPTW를 넘깁니다. 시간창, 적재 단위/무게, 팀별 허용 차량(스킬/근무), 고정 stop 순서, 제한시간이 들어갑니다.
+  - 반환된 순서를 휴리스틱과 같은 시뮬레이터로 다시 검증합니다.
+  - Python 미설치, 타임아웃, 해 없음, 검증 실패면 heuristic으로 fallback하고, 배차 화면에 경고로 사유를 보여줍니다.
 - 자동 계획 결과는 운영자가 검토하고 확정합니다. 수동 배정 시 위반이 있으면 경고하고, force 시 위반 내역을 기록합니다.
 
 ## 향후
-- 실측 데이터(stop당 작업시간, 구간 이동시간)를 쌓은 뒤 지도 API 거리 행렬과 OR-Tools(VRPTW)를 별도 Python worker로 붙입니다. 실패하거나 타임아웃되면 heuristic으로 fallback합니다.
+- 실측 데이터(stop당 작업시간, 구간 이동시간)를 쌓은 뒤 지도 API 거리 행렬로 이동시간 입력을 교체합니다. 현재 OR-Tools 입력도 Mock 이동시간(가정값)이므로, 최적화 효과는 실측 전까지 검증되지 않았습니다.

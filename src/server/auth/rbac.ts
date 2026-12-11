@@ -19,6 +19,10 @@ export const PERMISSIONS = [
   'claim.create',
   'privacy.manage',
   'finance.export',
+  'finance.settle',
+  'return.manage',
+  'merchant.settlement.read',
+  'merchant.return.request',
   'merchant.order.read',
   'merchant.order.write',
   'merchant.product.write',
@@ -32,14 +36,14 @@ const ALL = new Set<Permission>(PERMISSIONS);
 
 export const ROLE_PERMISSIONS: Record<Role, ReadonlySet<Permission>> = {
   ROLE_ADMIN: ALL,
-  ROLE_MERCHANT: new Set<Permission>(['merchant.order.read', 'merchant.order.write', 'merchant.product.write', 'merchant.export', 'claim.create', 'inbound.manage']),
+  ROLE_MERCHANT: new Set<Permission>(['merchant.order.read', 'merchant.order.write', 'merchant.product.write', 'merchant.export', 'merchant.settlement.read', 'merchant.return.request', 'claim.create', 'inbound.manage']),
   ROLE_DRIVER: new Set<Permission>(['driver.route.execute', 'claim.create']),
   ROLE_CUSTOMER: new Set<Permission>(['customer.booking', 'claim.create']),
   // ---- 향후 확장 역할 (화면 미구현, 권한만 정의)
-  ROLE_WAREHOUSE: new Set<Permission>(['shipment.read_all', 'shipment.warehouse_transition', 'inbound.manage']),
+  ROLE_WAREHOUSE: new Set<Permission>(['shipment.read_all', 'shipment.warehouse_transition', 'inbound.manage', 'return.manage']),
   ROLE_INSTALLER: new Set<Permission>(['driver.route.execute', 'claim.create']),
   ROLE_SUPPORT: new Set<Permission>(['shipment.read_all', 'claim.manage', 'claim.create']),
-  ROLE_FINANCE: new Set<Permission>(['admin.dashboard', 'finance.export', 'shipment.read_all']),
+  ROLE_FINANCE: new Set<Permission>(['admin.dashboard', 'finance.export', 'finance.settle', 'shipment.read_all']),
 };
 
 export function hasPermission(role: Role, perm: Permission): boolean {

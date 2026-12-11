@@ -5,11 +5,13 @@ import { addDays, seoulDate } from '../../lib/clock';
 import { releaseExpiredHolds } from '../capacity/capacity.service';
 import { notify } from '../notifications/notification.service';
 import { purgeOldLocations } from '../driver/driver.service';
+import { purgeExpiredRateLimitBuckets } from '../../auth/rate-limit';
 import { logger } from '../../lib/logger';
 
 /**
- * 백그라운드 작업 (MVP: 단순 함수 + `npm run jobs` 1회 실행 / cron 연동).
- * 물량 증가 시 jobs 테이블 기반 워커 또는 Redis/BullMQ 로 교체 (docs/architecture.md).
+ * 백그라운드 작업 함수.
+ * - `npm run jobs`: 전체 1회 실행 (cron 간단 연동)
+ * - `npm run worker`: jobs 테이블 기반 queue worker (재시도/중복 방지/다중 worker, queue.ts)
  */
 export async function expireHoldsJob(): Promise<number> {
   return getDb().transaction((tx) => releaseExpiredHolds(tx));
@@ -35,6 +37,7 @@ export async function runAllJobs() {
   const expired = await expireHoldsJob();
   const dayBefore = await dayBeforeNotificationsJob();
   const purged = await purgeOldLocations();
-  logger.info('jobs done', { expired, dayBefore, purged });
-  return { expired, dayBefore, purged };
+  const rateLimitBuckets = await purgeExpiredRateLimitBuckets();
+  logger.info('jobs done', { expired, dayBefore, purged, rateLimitBuckets });
+  return { expired, dayBefore, purged, rateLimitBuckets };
 }

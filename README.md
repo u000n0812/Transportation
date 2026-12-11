@@ -52,11 +52,22 @@ npm run dev
 ```
 브라우저에서 http://localhost:3000 을 엽니다. 헬스체크는 http://localhost:3000/api/health 입니다.
 
-### 5) 백그라운드 작업 (만료 hold 해제, 전날 알림, 위치 데이터 보존기간 경과분 삭제)
+### 5) 백그라운드 작업 (만료 hold 해제, 전날 알림, 위치/레이트리밋 데이터 정리, 월 정산 초안)
+두 가지 방식 중 하나를 고릅니다.
+```bash
+npm run worker
+```
+- `npm run worker`: DB 기반 job queue worker(상주 프로세스). `FOR UPDATE SKIP LOCKED`로 여러 개를 띄워도 같은 job을 중복 처리하지 않고, 실패 시 지수 백오프로 재시도합니다. 일/월 반복 작업은 dedupe key로 하루(월) 1회만 등록됩니다.
 ```bash
 npm run jobs
 ```
-운영에서는 cron 등으로 1~5분마다 실행합니다. hold 만료는 예약 API 호출 시에도 lazy하게 정리됩니다.
+- `npm run jobs`: 한 번 실행하고 끝나는 방식(cron에서 1~5분마다 호출). hold 만료는 예약 API 호출 시에도 lazy하게 정리됩니다.
+
+### 6) (선택) OR-Tools 경로 최적화
+```bash
+pip install -r workers/ortools/requirements.txt
+```
+`.env`에 `ROUTING_PROVIDER=ortools`를 넣으면 배차 자동계획이 Python worker(`workers/ortools/solve.py`, VRPTW)를 사용합니다. Python/OR-Tools가 없거나 시간 초과, 결과가 시간창·적재 검증을 통과하지 못하면 자동으로 휴리스틱으로 계획하고 배차 화면에 경고를 표시합니다.
 
 ## 데모 계정 (개발 전용)
 비밀번호는 `.env`의 `DEMO_PASSWORD`이며 기본값은 `demo1234!`입니다. **운영 DB에는 절대 seed하지 마세요.**
@@ -105,7 +116,7 @@ npm run test:e2e
 npm run check
 ```
 - `npm test`: unit + integration(concurrency, security 포함). 테스트 DB(`TEST_DATABASE_URL`)를 reset하고 seed한 뒤 실행합니다.
-- `npm run test:e2e`: 프로덕션 빌드 후 Playwright(375×812, Chromium)로 happy path와 실패 경로를 실행합니다(테스트 DB, 포트 3100).
+- `npm run test:e2e`: 프로덕션 빌드 후 Playwright(375×812, Chromium)로 happy path, 실패 경로, 반품·정산·신규 화면 스모크를 실행합니다(테스트 DB, 포트 3100).
 - `npm run check`: lint + typecheck + test + build.
 
 ## Provider 모드 (Mock / Sandbox / Production)
@@ -115,10 +126,20 @@ npm run check
 | 결제 | `PAYMENT_PROVIDER` | `mock` | Mock PG: 서버 금액 재검증, idempotency key, HMAC 서명 webhook |
 | 알림 | `NOTIFICATION_PROVIDER` | `mock` | NotificationLog에 기록(수신자 마스킹). 알림톡/SMS adapter는 추후 |
 | 파일 | `STORAGE_PROVIDER` | `local` | `storage/uploads/`. S3 호환 adapter는 추후 |
-| 경로 | `ROUTING_PROVIDER` | `heuristic` | Greedy insertion. `ortools`는 stub(별도 worker 연동 예정) |
+| 경로 | `ROUTING_PROVIDER` | `heuristic` | Greedy insertion. `ortools`: Python OR-Tools VRPTW worker, 실패 시 휴리스틱 fallback |
 | 위치 | `LOCATION_TRACKING_MODE` | `mock` | `off`/`mock`/`live`. live는 법률 검토 전 사용 금지(ADR-005) |
 
 Sandbox와 Production 모드로 바꾸려면 adapter 구현과 키 설정, 공식 API 문서 재확인이 필요합니다(`docs/architecture.md`).
+
+## 운영 확장 기능
+| 기능 | 화면 | 설명 |
+|---|---|---|
+| 배차 드래그앤드롭 | `/admin/dispatch` | 미배정 카드를 팀으로 끌어 배정, 다른 팀으로 이동(원자적 재배정), 같은 팀 안에서 순서 변경. 시간창/적재 위반 시 확인 후 강제 배정. 버튼 방식도 그대로 유지 |
+| 기사 실시간 위치 전송 | `/driver` | `LOCATION_TRACKING_MODE=live` + 기사 동의 + 배송 시작 상태에서만 60초 간격 전송, 일시정지 가능 |
+| 월 정산 | `/admin/settlements`, `/merchant/settlements` | 배송 완료 건 기준 초안 생성 → 확정 → 청구 처리. CSV(개인정보 없음). 판매사는 확정된 정산서만 조회 |
+| 반품 회수 | 배송 상세의 반품 패널, `/admin/returns` | 반품 요청 → (배송된 물품이면) 실제 capacity 슬롯으로 회수 일정 → 회수 → 판매사 인계 |
+| 관리자 보안 | `/admin/security` | TOTP 2단계 인증(RFC 6238), 콘솔 IP allowlist(`ADMIN_IP_ALLOWLIST`), `ADMIN_2FA_REQUIRED=true`면 등록 전까지 콘솔 사용 차단 |
+| 레이트리밋 저장소 | - | `RATE_LIMIT_STORE=db`면 여러 인스턴스가 PostgreSQL 버킷을 공유(DB 장애 시 메모리로 fallback) |
 
 ## 문서
 - `docs/architecture.md`: 모듈 구조, 핵심 흐름, 확장 포인트, 스케일링

@@ -3,7 +3,8 @@ import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
 import { hasPermission, type Permission } from '../auth/rbac';
 import { actorFromUser, getUserBySessionToken, readCookie, SESSION_COOKIE, type SessionUser } from '../auth/session';
-import { rateLimiter } from '../auth/rate-limit';
+import { rateLimitHit } from '../auth/rate-limit';
+import { assertConsoleIp, mfaEnrollmentRequired } from '../auth/admin-security';
 import type { Role } from '../db/schema';
 import type { Actor } from '../modules/audit/audit.service';
 
@@ -64,11 +65,14 @@ type Opts<B, Q> = {
   /** 'required'(기본) | 'optional' | 'none' */
   auth?: 'required' | 'optional' | 'none';
   roles?: Role[];
-  permission?: Permission;
+  /** 하나 또는 여러 권한(any-of) */
+  permission?: Permission | Permission[];
   body?: ZodType<B>;
   query?: ZodType<Q>;
   rateLimit?: { key: string; limit: number; windowMs: number };
   csrf?: boolean;
+  /** ADMIN_2FA_REQUIRED 상태에서 미등록 관리자도 호출 가능 (2단계 인증 등록/로그아웃 등) */
+  allowMfaEnrollment?: boolean;
 };
 
 type RouteContext<P> = { params: Promise<P> };
@@ -83,7 +87,7 @@ export function apiRoute<B = undefined, Q = undefined, P = Record<string, string
       if (opts.csrf !== false) checkOrigin(req);
       const ip = clientIp(req);
       if (opts.rateLimit) {
-        const r = rateLimiter.hit(`${opts.rateLimit.key}:${ip ?? 'unknown'}`, opts.rateLimit.limit, opts.rateLimit.windowMs);
+        const r = await rateLimitHit(`${opts.rateLimit.key}:${ip ?? 'unknown'}`, opts.rateLimit.limit, opts.rateLimit.windowMs);
         if (!r.allowed) throw new AppError('RATE_LIMITED', '요청이 너무 많습니다. 잠시 후 다시 시도하세요.');
       }
       const authMode = opts.auth ?? 'required';
@@ -92,10 +96,15 @@ export function apiRoute<B = undefined, Q = undefined, P = Record<string, string
         user = await getUserBySessionToken(readCookie(req.headers.get('cookie'), SESSION_COOKIE));
         if (!user && authMode === 'required') throw new AppError('UNAUTHENTICATED', '로그인이 필요합니다.');
       }
+      if (user) {
+        assertConsoleIp(user.role, ip);
+        if (!opts.allowMfaEnrollment && mfaEnrollmentRequired(user.role, user.mfaEnrolled)) throw new AppError('MFA_ENROLLMENT_REQUIRED', '관리자 2단계 인증 등록이 필요합니다. 보안 설정에서 등록하세요.');
+      }
       if (user && opts.roles && !opts.roles.includes(user.role)) throw new AppError('FORBIDDEN', '이 기능에 접근할 권한이 없습니다.');
       if (opts.permission) {
         if (!user) throw new AppError('UNAUTHENTICATED', '로그인이 필요합니다.');
-        if (!hasPermission(user.role, opts.permission)) throw new AppError('FORBIDDEN', '이 기능에 접근할 권한이 없습니다.');
+        const perms = Array.isArray(opts.permission) ? opts.permission : [opts.permission];
+        if (!perms.some((p) => hasPermission(user!.role, p))) throw new AppError('FORBIDDEN', '이 기능에 접근할 권한이 없습니다.');
       }
       let body = undefined as B;
       if (opts.body) {

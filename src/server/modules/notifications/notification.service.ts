@@ -18,6 +18,9 @@ export const NOTIFICATION_EVENTS = [
   'DELIVERY_FAILED',
   'CLAIM_UPDATED',
   'INBOUND_DAMAGED',
+  'RETURN_PICKUP_SCHEDULED',
+  'RETURN_PICKUP_CANCELLED',
+  'RETURN_COMPLETED',
 ] as const;
 export type NotificationEvent = (typeof NOTIFICATION_EVENTS)[number];
 export type Channel = 'SMS' | 'KAKAO' | 'PUSH' | 'EMAIL';
@@ -63,6 +66,9 @@ const TEMPLATES: Record<NotificationEvent, (v: Record<string, unknown>) => strin
   DELIVERY_FAILED: (v) => `[BigSlot] ${v.code} 배송에 실패했습니다(${v.reason ?? ''}). 재배송 일정을 안내드리겠습니다.`,
   CLAIM_UPDATED: (v) => `[BigSlot] ${v.code} 클레임 상태: ${v.status}`,
   INBOUND_DAMAGED: (v) => `[BigSlot] ${v.code} 입고 검수 중 파손이 확인되었습니다. 확인 부탁드립니다.`,
+  RETURN_PICKUP_SCHEDULED: (v) => `[BigSlot] ${v.code} 반품 회수 방문 예정: ${v.date} ${v.window}`,
+  RETURN_PICKUP_CANCELLED: (v) => `[BigSlot] ${v.code} 반품 회수 일정이 취소되었습니다. 다시 안내드리겠습니다.`,
+  RETURN_COMPLETED: (v) => `[BigSlot] ${v.code} 반품 처리가 완료되었습니다.`,
 };
 
 /**

@@ -1,8 +1,9 @@
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import type { Role } from '../db/schema';
 import { getUserBySessionToken, SESSION_COOKIE, actorFromUser, type SessionUser } from './session';
 import { ROLE_HOME } from './rbac';
+import { ipAllowed, isConsoleRole } from './admin-security';
 import type { Actor } from '../modules/audit/audit.service';
 
 /** 서버 컴포넌트용 현재 사용자 */
@@ -16,5 +17,8 @@ export async function requirePageUser(roles: Role[]): Promise<{ user: SessionUse
   const user = await currentUser();
   if (!user) redirect('/login');
   if (!roles.includes(user.role)) redirect(ROLE_HOME[user.role]);
-  return { user, actor: actorFromUser(user) };
+  const h = await headers();
+  const ip = h.get('x-forwarded-for')?.split(',')[0]?.trim() ?? h.get('x-real-ip') ?? null;
+  if (isConsoleRole(user.role) && !ipAllowed(ip)) redirect('/login?reason=ip');
+  return { user, actor: actorFromUser(user, ip) };
 }

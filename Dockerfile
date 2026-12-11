@@ -28,6 +28,15 @@ ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 RUN groupadd -r app && useradd -r -g app app && mkdir -p storage/uploads && chown -R app:app storage
 COPY --from=build --chown=app:app /app/.next/standalone ./
 COPY --from=build --chown=app:app /app/.next/static ./.next/static
+# (선택) OR-Tools 경로 worker: ROUTING_PROVIDER=ortools 일 때만 필요. 없으면 휴리스틱으로 자동 fallback.
+#   docker build --build-arg WITH_ORTOOLS=true -t bigslot .
+ARG WITH_ORTOOLS=false
+COPY --chown=app:app workers ./workers
+RUN if [ "$WITH_ORTOOLS" = "true" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends python3 python3-pip && \
+      pip3 install --no-cache-dir --break-system-packages -r workers/ortools/requirements.txt && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
 USER app
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

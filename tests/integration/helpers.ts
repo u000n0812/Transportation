@@ -89,3 +89,19 @@ export async function userIdOf(email: string) {
   const [u] = await getDb().select().from(users).where(eq(users.email, email));
   return u!.id;
 }
+
+/** 예약 가능한 shipment 를 주어진 시간대로 예약 + Mock 결제 확정 */
+export async function bookAndPay(token: string, window?: string, date?: string) {
+  const { createHold, createQuote, createBooking } = await import('@/server/modules/booking/booking.service');
+  const { createPayment, confirmPayment } = await import('@/server/modules/payments/payment.service');
+  const access = { token };
+  const list = await listAvailableSlots(access, null);
+  const slot = list.slots.find((s) => s.fits && (!window || s.windowStart === window) && (!date || s.date === date));
+  if (!slot) throw new Error('slot 없음');
+  const hold = await createHold(access, null, slot.id);
+  const quote = await createQuote(access, null, slot.id);
+  const b = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
+  const p = await createPayment(access, null, { bookingId: b.id, idempotencyKey: 'bp-' + b.id });
+  await confirmPayment(p.id, { access });
+  return { slot, bookingId: b.id, paymentId: p.id };
+}

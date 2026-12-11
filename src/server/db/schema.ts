@@ -202,6 +202,11 @@ export const users = pgTable(
     customerId: uuid('customer_id').references(() => customers.id),
     active: boolean('active').notNull().default(true),
     lastLoginAt: ts('last_login_at'),
+    /** 관리자 2단계 인증 (TOTP, RFC 6238). secret 은 PII 키로 암호화 저장 */
+    totpSecretEnc: text('totp_secret_enc'),
+    totpEnabledAt: ts('totp_enabled_at'),
+    /** TOTP 재사용 방지: 마지막으로 사용된 time-step */
+    totpLastStep: integer('totp_last_step'),
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex('users_email_uq').on(sql`lower(${t.email})`)],
@@ -981,9 +986,126 @@ export const jobs = pgTable(
     attempts: integer('attempts').notNull().default(0),
     lastError: text('last_error'),
     lockedAt: ts('locked_at'),
+    /** 같은 dedupe_key 의 대기/실행 중 job 은 하나만 (주기 작업 중복 적재 방지) */
+    dedupeKey: text('dedupe_key'),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    finishedAt: ts('finished_at'),
     createdAt: createdAt(),
   },
-  (t) => [index('jobs_pending_idx').on(t.status, t.runAt)],
+  (t) => [
+    index('jobs_pending_idx').on(t.status, t.runAt),
+    uniqueIndex('jobs_dedupe_active_uq')
+      .on(t.dedupeKey)
+      .where(sql`status IN ('PENDING','RUNNING') AND dedupe_key IS NOT NULL`),
+  ],
+);
+
+/** 다중 인스턴스 공유 rate limit (RATE_LIMIT_STORE=db) */
+export const rateLimitBuckets = pgTable(
+  'rate_limit_buckets',
+  {
+    key: text('key').primaryKey(),
+    count: integer('count').notNull(),
+    resetAt: ts('reset_at').notNull(),
+  },
+  (t) => [index('rate_limit_reset_idx').on(t.resetAt)],
+);
+
+// ---------------------------------------------------------------- settlement
+export const settlementStatusEnum = pgEnum('settlement_status', ['DRAFT', 'CONFIRMED', 'INVOICED']);
+/**
+ * 판매사 월별 정산서. DRAFT 는 재계산 가능, CONFIRMED 이후에는 변경 불가(라인 스냅샷 고정).
+ * 금액 계산 기준과 세금계산서 발행 주체는 사업/세무 검토 대상 (docs/legal-ops-checklist.md).
+ */
+export const settlements = pgTable(
+  'settlements',
+  {
+    id: id(),
+    merchantId: uuid('merchant_id')
+      .notNull()
+      .references(() => merchants.id),
+    /** YYYY-MM (배송 완료일, Asia/Seoul 기준) */
+    period: text('period').notNull(),
+    status: settlementStatusEnum('status').notNull().default('DRAFT'),
+    deliveredCount: integer('delivered_count').notNull().default(0),
+    customerPaidKrw: integer('customer_paid_krw').notNull().default(0),
+    refundedKrw: integer('refunded_krw').notNull().default(0),
+    merchantSubsidyKrw: integer('merchant_subsidy_krw').notNull().default(0),
+    merchantFeeKrw: integer('merchant_fee_krw').notNull().default(0),
+    /** 판매사 청구액 = 판매사 보조금 + 판매사 수수료 */
+    merchantBillKrw: integer('merchant_bill_krw').notNull().default(0),
+    contractSnapshot: jsonb('contract_snapshot').$type<Record<string, unknown>>().notNull().default({}),
+    note: text('note'),
+    createdBy: uuid('created_by'),
+    confirmedAt: ts('confirmed_at'),
+    confirmedBy: uuid('confirmed_by'),
+    invoicedAt: ts('invoiced_at'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [uniqueIndex('settlements_merchant_period_uq').on(t.merchantId, t.period)],
+);
+
+export const settlementLines = pgTable(
+  'settlement_lines',
+  {
+    id: id(),
+    settlementId: uuid('settlement_id')
+      .notNull()
+      .references(() => settlements.id, { onDelete: 'cascade' }),
+    shipmentId: uuid('shipment_id')
+      .notNull()
+      .references(() => shipments.id),
+    bookingId: uuid('booking_id').references(() => bookings.id),
+    shipmentCode: text('shipment_code').notNull(),
+    merchantOrderNo: text('merchant_order_no'),
+    deliveredAt: ts('delivered_at').notNull(),
+    customerPaidKrw: integer('customer_paid_krw').notNull().default(0),
+    refundedKrw: integer('refunded_krw').notNull().default(0),
+    merchantSubsidyKrw: integer('merchant_subsidy_krw').notNull().default(0),
+    merchantFeeKrw: integer('merchant_fee_krw').notNull().default(0),
+  },
+  /** 한 배송 건은 한 정산서에만 포함 */
+  (t) => [uniqueIndex('settlement_lines_shipment_uq').on(t.shipmentId), index('settlement_lines_settlement_idx').on(t.settlementId)],
+);
+
+// ---------------------------------------------------------------- return pickup
+export const returnPickupStatusEnum = pgEnum('return_pickup_status', ['SCHEDULED', 'PICKED_UP', 'COMPLETED', 'CANCELLED']);
+/**
+ * 반품 회수 일정. 고객 방문이 필요한 회수는 배송과 같은 slot capacity 를 사용한다 (가짜 가용성 방지).
+ * MVP: 회수 배차는 운영자가 배차 보드의 '회수 예정' 목록을 보고 수동 처리한다.
+ */
+export const returnPickups = pgTable(
+  'return_pickups',
+  {
+    id: id(),
+    shipmentId: uuid('shipment_id')
+      .notNull()
+      .references(() => shipments.id),
+    slotId: uuid('slot_id')
+      .notNull()
+      .references(() => deliverySlots.id),
+    pickupDate: date('pickup_date', { mode: 'string' }).notNull(),
+    windowStart: text('window_start').notNull(),
+    windowEnd: text('window_end').notNull(),
+    zone: text('zone').notNull(),
+    units: integer('units').notNull(),
+    status: returnPickupStatusEnum('status').notNull().default('SCHEDULED'),
+    reason: text('reason'),
+    teamNote: text('team_note'),
+    requestedBy: uuid('requested_by'),
+    pickedUpAt: ts('picked_up_at'),
+    completedAt: ts('completed_at'),
+    cancelledAt: ts('cancelled_at'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('return_pickups_date_idx').on(t.pickupDate, t.status),
+    uniqueIndex('return_pickups_one_active_uq')
+      .on(t.shipmentId)
+      .where(sql`status IN ('SCHEDULED','PICKED_UP')`),
+  ],
 );
 
 export type ShipmentStatus = (typeof shipmentStatusEnum.enumValues)[number];

@@ -38,6 +38,8 @@ export const POST = apiRoute<z.infer<typeof Body>, undefined, { id: string }>({ 
       return cancelBooking({ actor }, b.id, body.reason);
     }
     case 'transition':
+      // 반품 상태는 capacity(회수 일정)와 연결되므로 반품 처리 API(/api/returns)로만 변경한다
+      if (['RETURN_REQUESTED', 'RETURNING', 'RETURNED'].includes(body.to)) throw new AppError('CONFLICT', '반품 상태 변경은 반품 처리 메뉴를 사용하세요.');
       return getDb().transaction(async (tx) => {
         const s = await transitionShipment(tx, params.id, body.to, actor, { reason: body.reason });
         // 보관(STORED)으로 수동 전환 시 예약 가능/예약 연결까지 자동 진행

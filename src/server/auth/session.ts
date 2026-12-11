@@ -7,6 +7,7 @@ import { env } from '../config/env';
 import type { Actor } from '../modules/audit/audit.service';
 import { audit } from '../modules/audit/audit.service';
 import { AppError } from '../lib/errors';
+import { assertConsoleIp, verifyLoginTotp } from './admin-security';
 
 export const SESSION_COOKIE = 'bs_session';
 export const SESSION_TTL_HOURS = 12;
@@ -19,13 +20,15 @@ export type SessionUser = {
   merchantId: string | null;
   driverId: string | null;
   customerId: string | null;
+  /** 2단계 인증(TOTP) 활성화 여부 */
+  mfaEnrolled: boolean;
 };
 
 export function actorFromUser(u: SessionUser, ip?: string | null): Actor {
   return { userId: u.id, role: u.role, ip: ip ?? null, merchantId: u.merchantId, driverId: u.driverId, customerId: u.customerId };
 }
 
-export async function login(email: string, password: string, ip: string | null): Promise<{ token: string; user: SessionUser; expiresAt: Date }> {
+export async function login(email: string, password: string, ip: string | null, otp?: string | null): Promise<{ token: string; user: SessionUser; expiresAt: Date }> {
   const db = getDb();
   const [u] = await db
     .select()
@@ -42,16 +45,30 @@ export async function login(email: string, password: string, ip: string | null):
     await audit(db, { userId: u.id, role: u.role, ip }, 'auth.login_failed', 'user', u.id);
     throw fail;
   }
+  // 관리 콘솔 계정: IP 허용 목록 → 2단계 인증 순으로 검사 (비밀번호 검증 이후에만 노출)
+  try {
+    assertConsoleIp(u.role, ip);
+  } catch (e) {
+    await audit(db, { userId: u.id, role: u.role, ip }, 'auth.login_ip_denied', 'user', u.id);
+    throw e;
+  }
+  if (u.totpEnabledAt && u.totpSecretEnc) {
+    if (!otp) throw new AppError('MFA_REQUIRED', '인증 앱의 6자리 코드를 입력하세요.');
+    if (!(await verifyLoginTotp(u.id, u.totpSecretEnc, otp, u.totpLastStep))) {
+      await audit(db, { userId: u.id, role: u.role, ip }, 'auth.mfa_failed', 'user', u.id);
+      throw new AppError('MFA_REQUIRED', '인증 코드가 올바르지 않거나 이미 사용되었습니다.');
+    }
+  }
   const token = randomToken(32);
   const expiresAt = new Date(now().getTime() + SESSION_TTL_HOURS * 3600_000);
   await db.insert(sessions).values({ id: sha256(token), userId: u.id, expiresAt, ip });
   await db.update(users).set({ lastLoginAt: now() }).where(eq(users.id, u.id));
-  await audit(db, { userId: u.id, role: u.role, ip }, 'auth.login', 'user', u.id);
+  await audit(db, { userId: u.id, role: u.role, ip }, 'auth.login', 'user', u.id, { mfa: Boolean(u.totpEnabledAt) });
   return { token, expiresAt, user: toSessionUser(u) };
 }
 
 function toSessionUser(u: typeof users.$inferSelect): SessionUser {
-  return { id: u.id, email: u.email, role: u.role, displayName: u.displayName, merchantId: u.merchantId, driverId: u.driverId, customerId: u.customerId };
+  return { id: u.id, email: u.email, role: u.role, displayName: u.displayName, merchantId: u.merchantId, driverId: u.driverId, customerId: u.customerId, mfaEnrolled: u.totpEnabledAt !== null };
 }
 
 export async function getUserBySessionToken(token: string | undefined | null): Promise<SessionUser | null> {

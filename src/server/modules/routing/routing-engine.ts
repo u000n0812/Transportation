@@ -36,7 +36,7 @@ export type RoutingTeam = {
 export type PlannedStop = { deliveryId: string; arrivalMin: number; departureMin: number; waitMin: number; legKm: number; legMin: number; fixed: boolean };
 export type PlannedRoute = { teamKey: string; stops: PlannedStop[]; totalKm: number; totalDriveMin: number; startMin: number; endMin: number; usedUnits: number; usedWeightKg: number };
 export type Unassigned = { deliveryId: string; reasons: string[] };
-export type PlanResult = { routes: PlannedRoute[]; unassigned: Unassigned[] };
+export type PlanResult = { routes: PlannedRoute[]; unassigned: Unassigned[]; meta?: { engine: string; fallbackReason?: string; solveMs?: number } };
 
 export type ExistingRouteInput = { team: RoutingTeam; stops: Array<RoutingDelivery & { locked: boolean }> };
 export type ReplanChanges = { add?: RoutingDelivery[]; remove?: string[] };
@@ -135,7 +135,7 @@ function fmt(min: number): string {
 }
 
 export class HeuristicRoutingEngine implements RoutingEngine {
-  readonly name = 'heuristic';
+  readonly name: string = 'heuristic';
 
   plan(deliveries: RoutingDelivery[], teams: RoutingTeam[], m: MatrixLookup): PlanResult {
     const working = teams.map((team) => ({ team, seq: [...(team.fixedStops ?? [])], fixedIds: new Set((team.fixedStops ?? []).map((s) => s.id)) }));
@@ -222,22 +222,7 @@ export class HeuristicRoutingEngine implements RoutingEngine {
     }
     pool.push(...(changes.add ?? []).filter((d) => !removed.has(d.id)));
     const result = this.plan(pool, teams, m);
-    return { routes: [...frozenRoutes, ...result.routes.filter((r) => !frozenRoutes.some((f) => f.teamKey === r.teamKey))], unassigned: result.unassigned };
-  }
-}
-
-/**
- * OR-Tools adapter 자리표시자 (ADR-003).
- * 물량 증가 시 별도 Python optimization worker(OR-Tools VRPTW)로 분리하고,
- * 이 adapter 가 job queue 를 통해 요청/결과를 주고받는 구조를 상정한다.
- */
-export class ORToolsRoutingEngine implements RoutingEngine {
-  readonly name = 'ortools';
-  plan(): PlanResult {
-    throw new Error('ORToolsRoutingEngine 은 MVP 에서 미구현입니다 (ROUTING_PROVIDER=heuristic 사용). docs/architecture.md 참고');
-  }
-  replan(): PlanResult {
-    throw new Error('ORToolsRoutingEngine 은 MVP 에서 미구현입니다.');
+    return { routes: [...frozenRoutes, ...result.routes.filter((r) => !frozenRoutes.some((f) => f.teamKey === r.teamKey))], unassigned: result.unassigned, meta: result.meta };
   }
 }
 

@@ -25,13 +25,13 @@ import {
   estimateServiceMinutes,
   HeuristicRoutingEngine,
   MatrixLookup,
-  ORToolsRoutingEngine,
   simulateRoute,
   type ExistingRouteInput,
   type RoutingDelivery,
   type RoutingEngine,
   type RoutingTeam,
 } from '../routing/routing-engine';
+import { ORToolsRoutingEngine } from '../routing/ortools-engine';
 import { transitionShipment } from '../shipments/transition.service';
 import { notify } from '../notifications/notification.service';
 
@@ -193,6 +193,8 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
     const matrix = await buildMatrix(tx, [teams[0]?.team.depot ?? { lat: 0, lng: 0 }, ...[...deliveryById.values()].map((d) => d.location)]);
     const engine = getRoutingEngine();
     const result = engine.replan(existingInput, { add: [...toAdd, ...orphans] }, matrix);
+    if (result.meta?.fallbackReason) warnings.push(`OR-Tools 실패 → 휴리스틱으로 계획 (${result.meta.fallbackReason})`);
+    const usedEngine = result.meta?.engine ?? engine.name;
 
     // ---------------- persist
     const placed = new Set<string>();
@@ -219,7 +221,7 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
       if (!route) {
         [route] = await tx
           .insert(routes)
-          .values({ date, teamId: t.team.key, vehicleId: t.row.vehicleId, driverId: t.row.driverId, hubId: t.hubId, engine: engine.name })
+          .values({ date, teamId: t.team.key, vehicleId: t.row.vehicleId, driverId: t.row.driverId, hubId: t.hubId, engine: usedEngine })
           .returning();
       }
       await tx
@@ -229,7 +231,7 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
           plannedEndAt: seoulDateTime(date, minutesToHhmm(planned.endMin)),
           plannedDistanceKm: planned.totalKm,
           plannedDurationMin: planned.endMin - planned.startMin,
-          engine: engine.name,
+          engine: usedEngine,
         })
         .where(eq(routes.id, route!.id));
       let seq = 1;
@@ -273,7 +275,7 @@ export async function planRoutes(actor: Actor, date: string, mode: 'plan' | 'rep
     return {
       date,
       mode,
-      engine: engine.name,
+      engine: usedEngine,
       allocated: newlyAllocated.length,
       routes: result.routes.length,
       unassigned,
@@ -335,7 +337,12 @@ export async function recomputeRouteTimings(tx: Tx, routeId: string): Promise<{ 
  * 가능한 위치가 없으면 위반 사항을 반환하고, force=true 일 때만 경고와 함께 맨 끝에 추가한다.
  */
 export async function assignShipmentToTeam(actor: Actor, shipmentId: string, teamId: string, force = false) {
-  return getDb().transaction(async (tx) => {
+  return getDb().transaction((tx) => assignInTx(tx, actor, shipmentId, teamId, force));
+}
+
+/** 수동 배정 본체 (트랜잭션 내부). transferStop 에서도 재사용해 해제+재배정을 원자적으로 처리한다 */
+async function assignInTx(tx: Tx, actor: Actor, shipmentId: string, teamId: string, force: boolean) {
+  {
     const [s] = await tx.select().from(shipments).where(eq(shipments.id, shipmentId)).for('update');
     if (!s) throw notFound('배송 건');
     if (s.status !== 'BOOKED') throw new AppError('CONFLICT', `배차 가능한 상태가 아닙니다 (${s.status}). 거점 보관 + 예약 확정 건만 배차할 수 있습니다.`);
@@ -395,6 +402,52 @@ export async function assignShipmentToTeam(actor: Actor, shipmentId: string, tea
     await audit(tx, actor, 'dispatch.assign', 'route', route!.id, { shipmentId, teamId, forced: !best });
     await notify(tx, 'DRIVER_ASSIGNED', { shipmentId });
     return { routeId: route!.id, forced: !best, violations };
+  }
+}
+
+/**
+ * 드래그앤드롭: 배정된 대기 stop 을 다른 팀으로 옮긴다.
+ * 기존 stop 해제 + 새 팀 배정을 한 트랜잭션에서 처리하므로, 새 팀에 넣을 수 없으면 원래 배정이 그대로 유지된다.
+ */
+export async function transferStop(actor: Actor, stopId: string, teamId: string, force = false) {
+  return getDb().transaction(async (tx) => {
+    const [st] = await tx.select().from(routeStops).where(eq(routeStops.id, stopId)).for('update');
+    if (!st) throw notFound('stop');
+    if (st.status !== 'PENDING') throw new AppError('CONFLICT', '대기 중인 stop 만 다른 팀으로 옮길 수 있습니다.');
+    const [route] = await tx.select().from(routes).where(eq(routes.id, st.routeId));
+    if (route!.teamId === teamId) return { routeId: route!.id, forced: false, violations: [] as string[], unchanged: true };
+    const [s] = await tx.select().from(shipments).where(eq(shipments.id, st.shipmentId));
+    if (s?.status !== 'ALLOCATED') throw new AppError('CONFLICT', '이미 출발한 배송은 옮길 수 없습니다.');
+    await tx.delete(routeStops).where(eq(routeStops.id, st.id));
+    await transitionShipment(tx, st.shipmentId, 'BOOKED', actor, { reason: '드래그앤드롭 팀 변경 (해제)' });
+    await recomputeRouteTimings(tx, route!.id);
+    const r = await assignInTx(tx, actor, st.shipmentId, teamId, force);
+    await audit(tx, actor, 'dispatch.transfer', 'route_stop', st.id, { shipmentId: st.shipmentId, fromRouteId: route!.id, toTeamId: teamId, forced: r.forced });
+    return { ...r, unchanged: false };
+  });
+}
+
+/** 드래그앤드롭: 같은 route 안에서 대기 stop 을 원하는 위치(0-based)로 이동. 진행/완료 stop 앞으로는 이동 불가 */
+export async function reorderStop(actor: Actor, stopId: string, toIndex: number) {
+  return getDb().transaction(async (tx) => {
+    const [st] = await tx.select().from(routeStops).where(eq(routeStops.id, stopId)).for('update');
+    if (!st || st.status !== 'PENDING') throw new AppError('CONFLICT', '대기 중인 stop 만 순서를 바꿀 수 있습니다.');
+    const stops = await tx
+      .select()
+      .from(routeStops)
+      .where(and(eq(routeStops.routeId, st.routeId), inArray(routeStops.status, ACTIVE_STOP)))
+      .orderBy(asc(routeStops.sequence));
+    const minIndex = stops.filter((x) => x.status !== 'PENDING').length;
+    const target = Math.max(minIndex, Math.min(toIndex, stops.length - 1));
+    const order = stops.filter((x) => x.id !== st.id);
+    order.splice(target, 0, st);
+    const base = stops[0]?.sequence ?? 1;
+    for (let i = 0; i < order.length; i++) {
+      if (order[i]!.sequence !== base + i) await tx.update(routeStops).set({ sequence: base + i }).where(eq(routeStops.id, order[i]!.id));
+    }
+    const r = await recomputeRouteTimings(tx, st.routeId);
+    await audit(tx, actor, 'dispatch.reorder_stop', 'route_stop', stopId, { toIndex: target });
+    return r;
   });
 }
 

@@ -11,6 +11,18 @@ const EnvSchema = z.object({
   NOTIFICATION_PROVIDER: z.enum(['mock']).default('mock'),
   STORAGE_PROVIDER: z.enum(['local']).default('local'),
   ROUTING_PROVIDER: z.enum(['heuristic', 'ortools']).default('heuristic'),
+  /** OR-Tools worker 실행용 python 경로 (ortools 패키지 설치 필요) */
+  ORTOOLS_PYTHON: z.string().default('python3'),
+  ORTOOLS_TIME_LIMIT_MS: z.coerce.number().int().min(100).max(60_000).default(2000),
+  /** rate limit 저장소: memory(단일 인스턴스) | db(다중 인스턴스, PostgreSQL 공유) */
+  RATE_LIMIT_STORE: z.enum(['memory', 'db']).default('memory'),
+  /** 관리자 접근 허용 IP 목록 (쉼표 구분, 비우면 제한 없음). 예: 10.0.0.1,203.0.113.7 */
+  ADMIN_IP_ALLOWLIST: z.string().optional().default(''),
+  /** true 이면 관리자 로그인 시 TOTP 2단계 인증 필수 */
+  ADMIN_2FA_REQUIRED: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true'),
   ANALYTICS_PROVIDER: z.enum(['db']).default('db'),
   KAKAO_REST_API_KEY: z.string().optional(),
   NAVER_MAP_CLIENT_ID: z.string().optional(),

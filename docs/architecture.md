@@ -13,7 +13,8 @@
                             │
                 ┌───────────┼──────────────────────────────┐
                 ▼           ▼                              ▼
-           PostgreSQL   Provider adapters               Jobs (npm run jobs / cron)
+           PostgreSQL   Provider adapters               Jobs (npm run worker: DB queue / npm run jobs: cron)
+                                    └─ OR-Tools Python worker (stdin/stdout JSON, 선택)
            (Drizzle)    Map·Payment·Notification·       hold 만료, 전날 알림,
                         Storage·Routing·Analytics       위치 데이터 삭제
 ```
@@ -85,7 +86,14 @@ DB에는 UTC(`timestamptz`)로 저장하고, 화면 표시와 날짜 계산은 A
 - RBAC: `auth/rbac.ts`의 역할 → 권한 매핑. WAREHOUSE/INSTALLER/SUPPORT/FINANCE 역할은 매핑까지 정의되어 있습니다.
 - 서버측 인가: 모든 API에서 권한과 소유권을 검사합니다. 화면 숨김에만 의존하지 않습니다.
 - CSRF: 상태 변경 요청은 Origin과 Host가 일치해야 하며, SameSite 쿠키를 함께 씁니다.
-- Rate limit: 로그인, 예약 링크, hold, 결제, 업로드, 위치 API에 적용합니다. **in-memory이므로 다중 인스턴스에서는 Redis 등으로 교체해야 합니다.**
+- Rate limit: 로그인, 예약 링크, hold, 결제, 업로드, 위치, MFA API에 적용합니다.
+  - `RATE_LIMIT_STORE=memory`(기본, 단일 인스턴스) 또는 `db`(PostgreSQL `rate_limit_buckets` 원자적 upsert, 다중 인스턴스 공유).
+  - DB 오류 시 메모리로 fallback합니다.
+- 콘솔 보안 (ADMIN/WAREHOUSE/SUPPORT/FINANCE):
+  - TOTP 2단계 인증(RFC 6238, ±1 step, 같은 step 재사용 차단). 비밀키는 PII와 같은 키로 암호화해 저장합니다.
+  - `ADMIN_2FA_REQUIRED=true`면 등록 전까지 콘솔 API와 화면을 막고 등록 화면만 보여줍니다.
+  - `ADMIN_IP_ALLOWLIST`(정확 IP / IPv4 CIDR): 로그인, API, 페이지 모두에서 검사합니다.
+    - 클라이언트 IP는 X-Forwarded-For 첫 값이므로, **이 헤더를 덮어쓰는 신뢰 프록시 뒤에서만 유효합니다**.
 - PII:
   - 전화번호와 상세주소는 AES-256-GCM으로 암호화해 저장합니다(`*_enc`).
   - 고객 식별에는 HMAC 전화번호 해시를 씁니다.
@@ -97,19 +105,19 @@ DB에는 UTC(`timestamptz`)로 저장하고, 화면 표시와 날짜 계산은 A
 | 요구 | 확장 방법 |
 |---|---|
 | 다거점(부산 외) | `hubs`, 슬롯·팀에 hub 축이 있음 → 슬롯 생성과 배차 조회에 hubId 필터 추가 |
-| 정교한 경로 최적화 | `RoutingEngine` 구현을 OR-Tools worker(Python, 별도 프로세스)로 교체. 입력과 출력은 현재 인터페이스(JSON) 그대로. 실패 시 heuristic으로 fallback |
+| 정교한 경로 최적화 | **구현됨**: `ORToolsRoutingEngine` → `workers/ortools/solve.py`(VRPTW). 지도 API 거리 행렬로 교체하면 정확도가 오름 |
 | 신규 역할(창고, 설치, CS, 정산) | enum과 RBAC 매핑은 존재 → 화면과 API 권한 추가 |
 | 실 PG / 알림톡 / 지도 | 각 Provider 인터페이스의 구현 추가, env로 선택 |
-| 반품/회수 물류 | 상태머신에 RETURN_* 상태가 있음 → 회수 슬롯을 같은 capacity 모델로 처리 |
+| 반품/회수 물류 | **구현됨**: 회수 슬롯 예약(같은 capacity 모델). 다음: 회수 stop을 경로 엔진에 포함 |
 | B2B API(판매사 시스템 연동) | `/api/merchant/orders`를 API key 인증으로 개방, webhook으로 상태 푸시 |
 | 실시간 위치 | ADR-005 법률 검토 후 `LOCATION_TRACKING_MODE=live`, 보존기간 job 이미 존재 |
 
 ## 6. 스케일링 경로
 1. **현재(pilot)**: 단일 인스턴스와 단일 Postgres. 일 수백 건까지는 조건부 UPDATE 경합이 문제가 되지 않을 것으로 예상합니다(가정, 실측 필요).
 2. **다중 인스턴스**:
-   - rate limiter와 세션 캐시를 Redis로 옮깁니다.
-   - jobs를 `jobs` 테이블 기반 worker(SKIP LOCKED) 또는 BullMQ로 바꿉니다.
+   - `RATE_LIMIT_STORE=db`로 rate limit을 공유합니다(구현됨). 부하가 커지면 Redis로 옮깁니다.
+   - `npm run worker`(jobs 테이블, SKIP LOCKED, 재시도/백오프, dedupe)를 여러 개 띄울 수 있습니다(구현됨).
    - 파일은 S3 호환 스토리지로 옮깁니다.
 3. **읽기 부하**: KPI 쿼리를 read replica나 일 배치 집계 테이블로 분리합니다.
-4. **경로 최적화**: OR-Tools를 별도 worker로 두고 비동기로 계획합니다. 운영자가 확정하기 전까지는 제안 상태로 둡니다.
+4. **경로 최적화**: 현재 OR-Tools는 요청 안에서 동기로 실행합니다(제한시간 `ORTOOLS_TIME_LIMIT_MS`). 물량이 늘면 job queue로 비동기 계획하고, 운영자가 확정하기 전까지 제안 상태로 둡니다.
 5. 모듈 경계를 유지하면 서비스 분리가 가능하지만, **실증 단계에서는 분리하지 않습니다**.

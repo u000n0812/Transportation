@@ -5,6 +5,7 @@ import { ShipmentDetailView } from '@/components/shipments/ShipmentDetailView';
 import { EtaAndLinkActions } from '@/components/merchant/MerchantShipmentActions';
 import { AdminShipmentActions } from '@/components/admin/AdminWidgets';
 import { PageHeader } from '@/components/ui';
+import { ReturnPanel } from '@/components/shipments/ReturnPanel';
 
 export default async function AdminShipmentPage({ params }: { params: Promise<{ id: string }> }) {
   const { actor } = await requirePageUser(['ROLE_ADMIN']);
@@ -23,6 +24,7 @@ export default async function AdminShipmentPage({ params }: { params: Promise<{ 
         actions={
           <>
             <AdminShipmentActions shipmentId={id} status={d.shipment.status} nextStatuses={d.nextStatuses} hasActiveBooking={hasActive} />
+            <ReturnPanel shipmentId={id} status={d.shipment.status} pickupNeeded={d.returnInfo.pickupNeeded} pickup={d.returnInfo.pickup} ops={true} />
             <EtaAndLinkActions shipmentId={id} canEditEta={preArrival} etaEndpoint={`/api/admin/shipments/${id}`} linkEndpoint={`/api/admin/shipments/${id}`} linkBody={{ action: 'reissue_link' }} />
           </>
         }

@@ -36,23 +36,28 @@ docker run -d -p 3000:3000 --env-file .env.production -v bigslot-uploads:/app/st
 ```
 - **운영 DB에는 seed를 실행하지 마세요**(`scripts/seed.ts --reset`은 모든 테이블을 drop합니다. `APP_ENV=production`이면 seed와 reset 스크립트가 실행을 거부합니다).
 - 헬스체크는 `GET /api/health`입니다. DB에 연결되지 않으면 503을 반환합니다.
-- jobs는 1~5분 간격으로 실행합니다(cron, 스케줄러 등):
+- 백그라운드 작업은 상주 worker로 띄웁니다(여러 개 가능, SKIP LOCKED):
   ```bash
-  docker run --rm --env-file .env.production bigslot-tools npx tsx scripts/jobs.ts
+  docker run -d --env-file .env.production bigslot-tools npx tsx scripts/worker.ts
   ```
+  - 상주 프로세스를 둘 수 없으면 cron으로 1~5분마다 `npx tsx scripts/jobs.ts`를 실행해도 됩니다.
+- OR-Tools를 쓰려면 `docker build --build-arg WITH_ORTOOLS=true --target runner`로 빌드하고 `ROUTING_PROVIDER=ortools`를 설정합니다.
+  - 없으면 휴리스틱으로 자동 fallback합니다.
 
 ## 3. 로컬 전체 스택 (docker compose)
 ```bash
 docker compose --profile app up --build
 ```
-이 명령은 DB, 마이그레이션, 앱을 띄웁니다. 데모 데이터가 필요하면 `migrate` 서비스의 command를 seed로 바꿉니다(파일 주석 참고).
+이 명령은 DB, 마이그레이션, 앱, job worker를 띄웁니다. 데모 데이터가 필요하면 `migrate` 서비스의 command를 seed로 바꿉니다(파일 주석 참고).
 
 > 이 MVP 작성 환경에서는 Docker daemon을 쓸 수 없어 이미지 빌드는 실행하지 못했습니다(`docker compose config` 문법 검증만 함).
 > 대신 같은 단계(`npm ci`, `npm run build`, `npm run db:migrate`, `next start`)를 로컬 PostgreSQL로 검증했습니다.
 
 ## 4. 운영 전 필수 점검
 - [ ] HTTPS 종단(로드밸런서 또는 프록시). `APP_ENV=production`이면 쿠키에 Secure가 붙습니다.
-- [ ] 다중 인스턴스라면 rate limiter를 Redis 등 공유 저장소로 교체합니다(현재는 in-memory).
+- [ ] 다중 인스턴스라면 `RATE_LIMIT_STORE=db`를 설정합니다.
+- [ ] 콘솔 계정 보안: `ADMIN_2FA_REQUIRED=true`를 설정합니다. 사무실/VPN IP가 고정이면 `ADMIN_IP_ALLOWLIST`도 설정합니다.
+  - 프록시가 `X-Forwarded-For`를 클라이언트 값으로 덮어쓰는지 확인합니다(그렇지 않으면 위조 가능).
 - [ ] 업로드 파일 스토리지를 S3 호환으로 교체하거나 공유 볼륨을 씁니다. 버킷은 비공개로 둡니다.
 - [ ] DB 접근은 private network에서만 허용합니다. 앱 계정에는 최소 권한을 줍니다.
 - [ ] 로그 수집 시 PII 마스킹을 다시 확인합니다(logger는 마스킹하지만 인프라 로그도 확인).

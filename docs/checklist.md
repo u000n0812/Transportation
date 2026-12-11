@@ -22,15 +22,21 @@
 | KPI·경제성 | H1~H6 KPI, 단위경제성(SystemSetting 편집) | U, M |
 | 보안 | CUSTOMER → admin API 403, DRIVER의 판매사 주문 수정 403, MERCHANT A ↔ B 격리, 타 토큰 404, CSRF(교차 Origin 403), 422 검증, 로그에 전화번호 평문 없음 | S |
 | 운영 | `/api/health`, Dockerfile, docker-compose(문법 검증), `.env.example`, 배포 가이드 | M |
+| 경로 최적화 | OR-Tools VRPTW worker, 결과 재검증, 실패/타임아웃 시 휴리스틱 fallback | U, I |
+| 드래그앤드롭 배차 | 팀 배정, 팀 간 원자적 이동(실패 시 원복), 순서 변경, 위반 시 확인 후 force | I, M |
+| 기사 실시간 위치 | live 모드 + 동의 + 진행 중 route에서만 60초 간격 전송, 일시정지 | I(API), M |
+| 월 정산 | 초안 → 확정 → 청구, 재계산, 판매사 격리(초안 비공개), PII 없는 CSV, 월초 자동 초안 | I, E |
+| 반품 회수 | 요청, 회수 슬롯 예약(capacity 공유), 취소 시 반환, 회수 → 인계, 일반 전이로 RETURN_* 금지 | I, E |
+| 분산 rate limit | PostgreSQL 버킷(원자적 upsert, 동시 요청 정확성), DB 오류 시 메모리 fallback | I |
+| DB job queue | SKIP LOCKED claim, 재시도 백오프, dedupe, stale 복구, 상주 worker | U, I |
+| 관리자 보안 | TOTP 2FA(RFC 6238 벡터, 재사용 차단), 2FA 필수 시 등록 강제, 콘솔 IP allowlist | U, I |
 
 ## MVP 제외 범위 (AA)
 - 실제 지도, PG, 알림톡/SMS, S3 연동(인터페이스와 mock만 구현)
-- 실시간 GPS 지도 추적(ADR-005, 법률 검토 후)
-- OR-Tools 최적화 worker(stub)
-- 드래그앤드롭 배차(feature flag 자리만 있음, 버튼 배정으로 대체)
-- 정산 자동화와 세금계산서, 판매사 과금 청구
-- 반품 회수 슬롯 예약 UI(상태는 존재)
+- 고객용 실시간 GPS 지도 표시(위치 전송/저장은 구현, live 사용은 ADR-005 법률 검토 후)
+- 세금계산서 발행, 실제 청구/수납 연동(정산서 생성·확정·CSV까지만)
+- 회수 stop의 경로 엔진 포함(회수 일정 예약까지만, 배차는 수동)
+- TOTP 등록용 QR 이미지(otpauth URI와 비밀키 텍스트로 등록)
 - 다거점·다지역, 다국어, 네이티브 앱, 오프라인 모드
 - 고객 본인인증, 결제수단 저장
-- 분산 rate limit와 분산 job queue(단일 인스턴스 전제)
-- 관리자 2FA, IP 제한(운영 전 권장)
+- Redis 기반 rate limit/queue(현재는 PostgreSQL 기반)
