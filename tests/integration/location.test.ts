@@ -3,7 +3,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { closeDb, getDb } from '@/server/db/client';
 import { deliveryTeams, driverLocations, routes } from '@/server/db/schema';
 import { resetEnvCache } from '@/server/config/env';
-import { recordLocation, setLocationConsent } from '@/server/modules/driver/driver.service';
+import { purgeOldLocations, recordLocation, setLocationConsent } from '@/server/modules/driver/driver.service';
 import { AppError } from '@/server/lib/errors';
 import { loginAs, type Session } from './helpers';
 
@@ -60,5 +60,18 @@ describe('기사 위치정보 (ADR-005)', () => {
       await getDb().delete(driverLocations).where(eq(driverLocations.routeId, route.id));
       await getDb().update(routes).set({ status: original }).where(eq(routes.id, route.id));
     }
+  });
+
+  it('보존기간(LOCATION_RETENTION_DAYS)이 지난 위치 기록만 삭제한다', async () => {
+    const days = Number(process.env.LOCATION_RETENTION_DAYS ?? 7);
+    const driverId = driver.actor.driverId!;
+    const old = new Date(Date.now() - (days + 1) * 86_400_000);
+    const recent = new Date(Date.now() - 60_000);
+    const [o] = await getDb().insert(driverLocations).values({ driverId, routeId: null, ...BUSAN, recordedAt: old }).returning();
+    const [r] = await getDb().insert(driverLocations).values({ driverId, routeId: null, ...BUSAN, recordedAt: recent }).returning();
+    expect(await purgeOldLocations()).toBeGreaterThanOrEqual(1);
+    const left = (await getDb().select({ id: driverLocations.id }).from(driverLocations).where(inArray(driverLocations.id, [o!.id, r!.id]))).map((x) => x.id);
+    expect(left).toEqual([r!.id]);
+    await getDb().delete(driverLocations).where(eq(driverLocations.id, r!.id));
   });
 });

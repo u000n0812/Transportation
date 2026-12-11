@@ -29,7 +29,8 @@ type Ctx = {
   booking: null | { id: string; code: string; status: string; deliveryDate: string; windowStart: string; windowEnd: string; totalKrw: number; provisional: boolean; needsReschedule: boolean; quoteSnapshot: Quote };
   payment: null | { id: string; status: string; amountKrw: number };
   history: Array<{ status: string; at: string; reason: string | null }>;
-  delivery: null | { plannedArrivalAt: string | null; actualArrivalAt: string | null; status: string; routeStatus: string; driverName: string };
+  delivery: null | { plannedArrivalAt: string | null; actualArrivalAt: string | null; status: string; routeStatus: string; driverName: string; stopsAhead: number | null };
+  locationMode: 'off' | 'mock' | 'live';
   pod: null | { deliveredAt: string; receiverName: string; photos: number };
   claims: Array<{ id: string; code: string; type: string; status: string; createdAt: string }>;
   cancellation: { stage: string; policy: { allowed: boolean; feeKrw: number }; note: string };
@@ -721,7 +722,23 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
         ) : (
           <p className="mt-1 text-sm text-slate-500">배송 전날까지 기사가 배정되면 예상 도착 시간을 안내드립니다.</p>
         )}
-        <p className="mt-1 text-xs text-slate-400">기사 실시간 위치 공유는 기본적으로 제공하지 않습니다 (개인정보·위치정보 검토 후 도입 예정).</p>
+        {ctx.delivery?.stopsAhead != null && (
+          <p className="mt-1 text-sm" data-testid="stops-ahead">
+            {ctx.delivery.stopsAhead === 0 ? (
+              <b className="text-brand-600">다음 순서로 방문 예정입니다.</b>
+            ) : (
+              <>
+                고객님 앞에 <b>{ctx.delivery.stopsAhead}곳</b>의 배송이 남아 있습니다.
+              </>
+            )}
+            {ctx.locationMode === 'mock' && <span className="ml-1 text-xs text-slate-400">(모의 추적 · 좌표 미사용)</span>}
+          </p>
+        )}
+        <p className="mt-1 text-xs text-slate-400">
+          {ctx.locationMode === 'live'
+            ? '기사 동의에 따라 배송 중에만 위치 정보가 처리되며, 보존기간 경과 후 삭제됩니다.'
+            : '기사 실시간 위치 공유는 제공하지 않고 배송 순서 기준으로 안내합니다 (위치정보 관련 법률 검토 후 도입 예정).'}
+        </p>
         <ol className="mt-3 space-y-1 border-l-2 border-slate-200 pl-3 text-xs">
           {ctx.history.map((h, i) => (
             <li key={i}>

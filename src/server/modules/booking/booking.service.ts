@@ -1,4 +1,4 @@
-import { and, asc, between, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, between, desc, eq, inArray, lt } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb, type DbOrTx, type Tx } from '../../db/client';
 import {
@@ -31,6 +31,7 @@ import { AppError, forbidden, notFound } from '../../lib/errors';
 import { decryptPII, sha256 } from '../../lib/crypto';
 import { addDays, hhmmToMinutes, now, seoulDate } from '../../lib/clock';
 import { shortCode } from '../../lib/ids';
+import { env } from '../../config/env';
 import type { SessionUser } from '../../auth/session';
 import { actorFromUser } from '../../auth/session';
 import { audit, SYSTEM_ACTOR, type Actor } from '../audit/audit.service';
@@ -154,6 +155,16 @@ export async function getBookingContext(access: CustomerAccess, user: SessionUse
     .where(eq(routeStops.shipmentId, s.id))
     .orderBy(desc(routeStops.plannedArrivalAt))
     .limit(1);
+  // 당일 추적: 좌표가 아니라 같은 route 에서 내 앞 순서의 미완료 stop 수로 진행 상황을 안내한다 (ADR-005)
+  const stopsAhead =
+    stop && stop.routeStatus === 'IN_PROGRESS' && ['PENDING', 'ARRIVED', 'INSTALLING'].includes(stop.stop.status)
+      ? (
+          await db
+            .select({ id: routeStops.id })
+            .from(routeStops)
+            .where(and(eq(routeStops.routeId, stop.stop.routeId), lt(routeStops.sequence, stop.stop.sequence), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING'])))
+        ).length
+      : null;
   const pod = (await db.select().from(proofsOfDelivery).where(eq(proofsOfDelivery.shipmentId, s.id)).limit(1))[0] ?? null;
   const shipmentClaims = await db.select().from(claims).where(eq(claims.shipmentId, s.id)).orderBy(desc(claims.createdAt));
   const payment = lastBooking ? ((await db.select().from(payments).where(eq(payments.bookingId, lastBooking.id)).orderBy(desc(payments.createdAt)).limit(1))[0] ?? null) : null;
@@ -190,7 +201,8 @@ export async function getBookingContext(access: CustomerAccess, user: SessionUse
     booking: lastBooking,
     payment: payment ? { id: payment.id, status: payment.status, amountKrw: payment.amountKrw } : null,
     history: history.map((h) => ({ status: h.newStatus, at: h.createdAt, reason: h.reason })),
-    delivery: stop ? { plannedArrivalAt: stop.stop.plannedArrivalAt, actualArrivalAt: stop.stop.actualArrivalAt, status: stop.stop.status, routeStatus: stop.routeStatus, driverName: stop.driverName } : null,
+    delivery: stop ? { plannedArrivalAt: stop.stop.plannedArrivalAt, actualArrivalAt: stop.stop.actualArrivalAt, status: stop.stop.status, routeStatus: stop.routeStatus, driverName: stop.driverName, stopsAhead } : null,
+    locationMode: env().LOCATION_TRACKING_MODE,
     pod: pod ? { deliveredAt: pod.deliveredAt, receiverName: pod.receiverName, photos: pod.photoFileIds.length } : null,
     claims: shipmentClaims.map((c) => ({ id: c.id, code: c.code, type: c.claimType, status: c.status, createdAt: c.createdAt })),
     cancellation: { stage, policy: policy.stages[stage] ?? { allowed: false, feeKrw: 0 }, note: policy.note },

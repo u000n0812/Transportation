@@ -16,8 +16,8 @@
 | 상태머신 | 역할 제한 전이, 이력과 감사로그 | U, I |
 | 배차 | 보드, 수동 배정(위반 경고·force), 자동 계획, Replan(고정 stop 유지) | I, E |
 | 기사 | route 시작 → 도착 → (설치) → POD(사진·수령확인) 완료 / 실패 사유 / 현장 예외 | I, E |
-| 위치정보 | 동의·철회, mock에서 미저장, live에서도 진행 중인 본인 route만 저장, 보존기간 삭제 job | I |
-| 고객 추적 | 상태, 이력, POD, 클레임, 만족도(NPS) | E, M |
+| 위치정보 | 동의·철회, mock에서 미저장, live에서도 진행 중인 본인 route만 저장, 보존기간 경과분만 삭제 | I |
+| 고객 추적 | 상태, 이력, 예상 도착, 당일 "앞선 배송 n곳"(좌표 미사용 모의 추적), POD, 클레임, 만족도(NPS) | I, E, M |
 | 관리자 | Dashboard, Orders, Shipments, Inbound, Inventory, Bookings, Calendar, Dispatch, Routes, Drivers, Vehicles, Merchants, Claims, Exceptions, Pricing, Capacity, KPI, Audit Logs, Settings | M |
 | KPI·경제성 | H1~H6 KPI, 단위경제성(SystemSetting 편집) | U, M |
 | 보안 | CUSTOMER → admin API 403, DRIVER의 판매사 주문 수정 403, MERCHANT A ↔ B 격리, 타 토큰 404, CSRF(교차 Origin 403), 422 검증, 로그에 전화번호 평문 없음 | S |

@@ -6,7 +6,7 @@ import { createBooking, createHold, createQuote } from '@/server/modules/booking
 import { confirmPayment, createPayment } from '@/server/modules/payments/payment.service';
 import { assignShipmentToTeam, planRoutes, setStopLocked } from '@/server/modules/dispatch/dispatch.service';
 import { arriveStop, completeStop, failStop, getDriverRoutes, startRoute } from '@/server/modules/driver/driver.service';
-import { listAvailableSlots } from '@/server/modules/booking/booking.service';
+import { getBookingContext, listAvailableSlots } from '@/server/modules/booking/booking.service';
 import { AppError } from '@/server/lib/errors';
 import { loginAs, makeBookableShipment, type Session } from './helpers';
 
@@ -98,6 +98,17 @@ describe('배차 → 기사 배송 완료/실패', () => {
     const stopOk = stops.find((x) => x.st.shipmentId === ok.shipmentId)!;
     const stopNg = stops.find((x) => x.st.shipmentId === ng.shipmentId)!;
     const actorFor = (x: typeof stopOk) => (x.r.teamId === team.id ? driver.actor : admin.actor);
+
+    // 고객 당일 추적: 좌표 없이 앞 순서의 미완료 stop 수로 안내 (ADR-005)
+    const ctxOk = await getBookingContext({ token: ok.bookingToken }, null);
+    const ctxNg = await getBookingContext({ token: ng.bookingToken }, null);
+    expect(ctxOk.locationMode).toBe('mock');
+    expect(ctxOk.delivery?.stopsAhead).toEqual(expect.any(Number));
+    expect(ctxNg.delivery?.stopsAhead).toEqual(expect.any(Number));
+    if (stopOk.r.id === stopNg.r.id) {
+      const [first, second] = stopOk.st.sequence < stopNg.st.sequence ? [ctxOk, ctxNg] : [ctxNg, ctxOk];
+      expect(second.delivery!.stopsAhead!).toBeGreaterThan(first.delivery!.stopsAhead!);
+    }
 
     await arriveStop(actorFor(stopOk), stopOk.st.id);
     // 사진 없이 완료 불가
