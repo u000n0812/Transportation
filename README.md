@@ -110,7 +110,7 @@ npm run check
 | 결제 | `PAYMENT_PROVIDER` | `mock` | Mock PG: 서버 금액 재검증, idempotency key, HMAC 서명 webhook |
 | 알림 | `NOTIFICATION_PROVIDER` | `mock` | NotificationLog에 기록(수신자 마스킹). 알림톡/SMS adapter는 추후 |
 | 파일 | `STORAGE_PROVIDER` | `local` | `storage/uploads/`. S3 호환 adapter는 추후 |
-| 경로 | `ROUTING_PROVIDER` | `heuristic` | Greedy insertion. `ortools`는 stub(별도 worker 연동 예정) |
+| 경로 | `ROUTING_PROVIDER` | `heuristic` | Greedy insertion. 정교한 최적화 엔진은 실측 데이터 확보 후 검토(ADR-003) |
 | 위치 | `LOCATION_TRACKING_MODE` | `mock` | `off`/`mock`/`live`. live는 법률 검토 전 사용 금지(ADR-005) |
 
 Sandbox와 Production 모드로 바꾸려면 adapter 구현과 키 설정, 공식 API 문서 재확인이 필요합니다(`docs/architecture.md`).

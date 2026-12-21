@@ -17,7 +17,6 @@ import {
 } from '../../db/schema';
 import { AppError, notFound } from '../../lib/errors';
 import { hhmmToMinutes, minutesToHhmm, seoulDateTime } from '../../lib/clock';
-import { env } from '../../config/env';
 import { audit, SYSTEM_ACTOR, type Actor } from '../audit/audit.service';
 import { getSetting } from '../settings/settings.service';
 import { getMapProvider, type GeoPoint } from '../maps/map-provider';
@@ -25,7 +24,6 @@ import {
   estimateServiceMinutes,
   HeuristicRoutingEngine,
   MatrixLookup,
-  ORToolsRoutingEngine,
   simulateRoute,
   type ExistingRouteInput,
   type RoutingDelivery,
@@ -36,7 +34,7 @@ import { transitionShipment } from '../shipments/transition.service';
 import { notify } from '../notifications/notification.service';
 
 export function getRoutingEngine(): RoutingEngine {
-  return env().ROUTING_PROVIDER === 'ortools' ? new ORToolsRoutingEngine() : new HeuristicRoutingEngine();
+  return new HeuristicRoutingEngine();
 }
 
 type TeamMeta = { team: RoutingTeam; row: typeof deliveryTeams.$inferSelect; vehicleName: string; driverName: string; hubId: string };

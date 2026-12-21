@@ -28,7 +28,7 @@
 | pricing | PricingRule 기반 견적, 현장 변동 항목 표시, 스냅샷 |
 | payments | PaymentProvider(Mock), 서버 금액 재검증, idempotency, webhook 서명·중복 방지, 환불 |
 | dispatch | 배차 보드, 수동 배정, 자동 계획, Replan(고정 stop 유지), 날짜별 advisory lock |
-| routing | `RoutingEngine` 인터페이스, HeuristicRoutingEngine(greedy insertion), ORTools stub |
+| routing | `RoutingEngine` 인터페이스, HeuristicRoutingEngine(greedy insertion) |
 | driver | 기사 route·stop 실행, POD, 실패 사유, 위치정보 동의·수집(mock)·보존기간 삭제 |
 | claims | 클레임 유형·상태, 손상 단계, 사진 체인 |
 | exceptions | 운영 예외 등록·해결(관리자 Exceptions 화면) |
@@ -72,7 +72,7 @@ DB에는 UTC(`timestamptz`)로 저장하고, 화면 표시와 날짜 계산은 A
 | PaymentProvider | MockPaymentProvider(HMAC webhook) | `PAYMENT_PROVIDER` |
 | NotificationProvider | MockNotificationProvider(로그 저장) | `NOTIFICATION_PROVIDER` |
 | StorageProvider | LocalStorageProvider(`storage/uploads`) | `STORAGE_PROVIDER` |
-| RoutingEngine | HeuristicRoutingEngine / OrToolsRoutingEngine(stub) | `ROUTING_PROVIDER` |
+| RoutingEngine | HeuristicRoutingEngine | `ROUTING_PROVIDER` |
 | AnalyticsProvider | DbAnalyticsProvider(`analytics_events`) | `ANALYTICS_PROVIDER` |
 
 실제 adapter를 붙일 때의 원칙:

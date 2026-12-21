@@ -226,21 +226,6 @@ export class HeuristicRoutingEngine implements RoutingEngine {
   }
 }
 
-/**
- * OR-Tools adapter 자리표시자 (ADR-003).
- * 물량 증가 시 별도 Python optimization worker(OR-Tools VRPTW)로 분리하고,
- * 이 adapter 가 job queue 를 통해 요청/결과를 주고받는 구조를 상정한다.
- */
-export class ORToolsRoutingEngine implements RoutingEngine {
-  readonly name = 'ortools';
-  plan(): PlanResult {
-    throw new Error('ORToolsRoutingEngine 은 MVP 에서 미구현입니다 (ROUTING_PROVIDER=heuristic 사용). docs/architecture.md 참고');
-  }
-  replan(): PlanResult {
-    throw new Error('ORToolsRoutingEngine 은 MVP 에서 미구현입니다.');
-  }
-}
-
 /** 배송 1건의 현장 작업시간(분) 추정 — 모든 계수는 가정값(SettingsShape.routing) */
 export function estimateServiceMinutes(args: {
   baseStopMinutes: number;

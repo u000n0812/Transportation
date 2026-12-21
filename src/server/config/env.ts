@@ -10,7 +10,7 @@ const EnvSchema = z.object({
   PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
   NOTIFICATION_PROVIDER: z.enum(['mock']).default('mock'),
   STORAGE_PROVIDER: z.enum(['local']).default('local'),
-  ROUTING_PROVIDER: z.enum(['heuristic', 'ortools']).default('heuristic'),
+  ROUTING_PROVIDER: z.enum(['heuristic']).default('heuristic'),
   ANALYTICS_PROVIDER: z.enum(['db']).default('db'),
   KAKAO_REST_API_KEY: z.string().optional(),
   NAVER_MAP_CLIENT_ID: z.string().optional(),
