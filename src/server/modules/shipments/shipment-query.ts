@@ -1,7 +1,6 @@
 import { and, desc, eq, ilike, inArray, or, type SQL } from 'drizzle-orm';
 import { getDb } from '../../db/client';
 import {
-  returnPickups,
   addresses,
   bookings,
   claims,
@@ -99,12 +98,7 @@ export async function getShipmentDetail(actor: Actor, shipmentId: string) {
       claims: cls,
       exceptions: exs,
       notifications: notis,
-      // 반품 상태는 반품 패널(/api/returns)에서만 변경
-      nextStatuses: nextStatuses(s.status, actor.role).filter((x) => !['RETURN_REQUESTED', 'RETURNING', 'RETURNED'].includes(x)),
-      returnInfo: {
-        pickupNeeded: s.deliveredAt !== null,
-        pickup: (await tx.select().from(returnPickups).where(eq(returnPickups.shipmentId, s.id)).orderBy(desc(returnPickups.createdAt)).limit(1)).find((p) => p.status !== 'CANCELLED') ?? null,
-      },
+      nextStatuses: nextStatuses(s.status, actor.role),
     };
   });
 }

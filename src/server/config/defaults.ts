@@ -81,7 +81,7 @@ export const DEFAULT_SETTINGS = {
     routeWorkHours: 9,
   },
   feature_flags: {
-    dragDropDispatch: true,
+    dragDropDispatch: false,
     provisionalBooking: true,
   },
 } as const;

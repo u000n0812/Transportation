@@ -1,7 +1,7 @@
 import { env } from '../config/env';
 
 /**
- * 클라이언트 IP 추출 (rate limit 키, 콘솔 IP allowlist, 감사로그 공용).
+ * 클라이언트 IP 추출 (rate limit 키, 감사로그 공용).
  *
  * X-Forwarded-For 는 "client, proxy1, proxy2" 순으로 쌓이며, 맨 앞 값은 클라이언트가 임의로 넣을 수 있다.
  * 따라서 앞에서부터 읽지 않고, 우리가 운영하는 프록시 수(TRUSTED_PROXY_HOPS)만큼 오른쪽에서 센 값을 쓴다.

@@ -11,9 +11,6 @@ export type ErrorCode =
   | 'NOT_BOOKABLE'
   | 'PAYMENT_FAILED'
   | 'RATE_LIMITED'
-  | 'MFA_REQUIRED'
-  | 'MFA_ENROLLMENT_REQUIRED'
-  | 'IP_NOT_ALLOWED'
   | 'INTERNAL_ERROR';
 
 const STATUS: Record<ErrorCode, number> = {
@@ -29,9 +26,6 @@ const STATUS: Record<ErrorCode, number> = {
   NOT_BOOKABLE: 409,
   PAYMENT_FAILED: 402,
   RATE_LIMITED: 429,
-  MFA_REQUIRED: 401,
-  MFA_ENROLLMENT_REQUIRED: 403,
-  IP_NOT_ALLOWED: 403,
   INTERNAL_ERROR: 500,
 };
 

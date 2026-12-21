@@ -23,7 +23,6 @@ export const ANALYTICS_EVENTS = [
   'delivery_failed',
   'claim_created',
   'feedback_submitted',
-  'return_picked_up',
 ] as const;
 export type AnalyticsEventName = (typeof ANALYTICS_EVENTS)[number];
 
