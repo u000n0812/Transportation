@@ -18,6 +18,8 @@ export type RoutingDelivery = {
   weightKg: number;
   requiredWorkers: number;
   minVehicleClass: VehicleClass;
+  /** DELIVERY(기본): 거점에서 싣고 나가 내림 / PICKUP: 현장에서 싣고 거점으로 가져옴 (귀로 집하) */
+  kind?: 'DELIVERY' | 'PICKUP';
 };
 
 export type RoutingTeam = {
@@ -34,7 +36,7 @@ export type RoutingTeam = {
 };
 
 export type PlannedStop = { deliveryId: string; arrivalMin: number; departureMin: number; waitMin: number; legKm: number; legMin: number; fixed: boolean };
-export type PlannedRoute = { teamKey: string; stops: PlannedStop[]; totalKm: number; totalDriveMin: number; startMin: number; endMin: number; usedUnits: number; usedWeightKg: number };
+export type PlannedRoute = { teamKey: string; stops: PlannedStop[]; totalKm: number; emptyKm: number; totalDriveMin: number; startMin: number; endMin: number; usedUnits: number; usedWeightKg: number };
 export type Unassigned = { deliveryId: string; reasons: string[] };
 export type PlanResult = { routes: PlannedRoute[]; unassigned: Unassigned[] };
 
@@ -72,7 +74,20 @@ export class MatrixLookup {
   }
 }
 
-export type Simulation = { feasible: boolean; violations: string[]; stops: PlannedStop[]; totalKm: number; totalDriveMin: number; endMin: number };
+export type Simulation = {
+  feasible: boolean;
+  violations: string[];
+  stops: PlannedStop[];
+  totalKm: number;
+  /** 적재량 0 상태로 달린 거리 (공차 km) */
+  emptyKm: number;
+  /** 운행 중 최대 적재 단위 */
+  peakUnits: number;
+  totalDriveMin: number;
+  endMin: number;
+};
+
+const isPickup = (d: RoutingDelivery) => d.kind === 'PICKUP';
 
 /** 정적 제약: 인원, 차량 등급, 적재 capacity, 중량 */
 export function staticViolations(team: RoutingTeam, d: RoutingDelivery): string[] {
@@ -87,16 +102,34 @@ export function staticViolations(team: RoutingTeam, d: RoutingDelivery): string[
 /**
  * route 시뮬레이션: 거점 출발 → 순서대로 방문 → 거점 복귀.
  * - 시간창: 도착 시각이 window_end 이하여야 함. 일찍 도착하면 window_start 까지 대기.
- * - capacity/중량: MVP 는 1일 1회 상차(재상차 없음) 가정.
+ * - 적재: 거점에서 배송 물품을 모두 싣고 출발(재상차 없음). 배송 stop 에서 내리고, 귀로 집하 stop 에서 싣는다.
+ *   모든 구간에서 적재 단위/중량이 차량 한도 이하여야 한다 → 배송으로 비운 공간에 집하 물품을 싣는 순서가 자연스럽게 선택된다.
+ * - 공차 km: 적재 0 상태로 달린 구간 거리 (배송을 마친 뒤 빈 차로 복귀하는 거리 등).
  * - 기사 근무시간: 거점 복귀 시각 ≤ shift 종료.
  */
 export function simulateRoute(team: RoutingTeam, seq: RoutingDelivery[], m: MatrixLookup): Simulation {
   const violations: string[] = [];
-  const units = seq.reduce((s, d) => s + d.capacityUnits, 0);
-  const weight = seq.reduce((s, d) => s + d.weightKg, 0);
-  if (units > team.vehicle.maxCapacityUnits) violations.push(`적재 capacity 초과 (${units}/${team.vehicle.maxCapacityUnits})`);
-  if (weight > team.vehicle.maxWeightKg) violations.push(`중량 초과 (${Math.round(weight)}/${team.vehicle.maxWeightKg}kg)`);
+  let loadUnits = seq.filter((d) => !isPickup(d)).reduce((s, d) => s + d.capacityUnits, 0);
+  let loadKg = seq.filter((d) => !isPickup(d)).reduce((s, d) => s + d.weightKg, 0);
+  let peakUnits = loadUnits;
+  let peakKg = loadKg;
+  for (const d of seq) {
+    if (isPickup(d)) {
+      loadUnits += d.capacityUnits;
+      loadKg += d.weightKg;
+    } else {
+      loadUnits -= d.capacityUnits;
+      loadKg -= d.weightKg;
+    }
+    peakUnits = Math.max(peakUnits, loadUnits);
+    peakKg = Math.max(peakKg, loadKg);
+  }
+  if (peakUnits > team.vehicle.maxCapacityUnits) violations.push(`적재 capacity 초과 (${peakUnits}/${team.vehicle.maxCapacityUnits})`);
+  if (peakKg > team.vehicle.maxWeightKg) violations.push(`중량 초과 (${Math.round(peakKg)}/${team.vehicle.maxWeightKg}kg)`);
   for (const d of seq) violations.push(...staticViolations(team, d).filter((x) => !x.startsWith('상품')));
+  // 구간별 적재량 (공차 km 계산용): 출발 시 배송 물품 전량
+  let legLoad = seq.filter((d) => !isPickup(d)).reduce((s, d) => s + d.capacityUnits, 0);
+  let emptyKm = 0;
 
   // 첫 stop 의 시간창 시작에 맞춰 출발 (불필요한 대기 최소화)
   let t = team.shiftStartMin;
@@ -114,6 +147,8 @@ export function simulateRoute(team: RoutingTeam, seq: RoutingDelivery[], m: Matr
     t += legMin;
     totalKm += legKm;
     totalDrive += legMin;
+    if (legLoad === 0) emptyKm += legKm;
+    legLoad += isPickup(d) ? d.capacityUnits : -d.capacityUnits;
     if (t > d.windowEndMin) violations.push(`시간창 위반: ${d.id} 도착 ${fmt(t)} > ${fmt(d.windowEndMin)}`);
     const wait = Math.max(0, d.windowStartMin - t);
     const arrival = t + wait;
@@ -126,8 +161,9 @@ export function simulateRoute(team: RoutingTeam, seq: RoutingDelivery[], m: Matr
   t += backMin;
   totalKm += backKm;
   totalDrive += backMin;
+  if (seq.length && legLoad === 0) emptyKm += backKm;
   if (seq.length && t > team.shiftEndMin) violations.push(`기사 근무시간 초과 (복귀 ${fmt(t)} > ${fmt(team.shiftEndMin)})`);
-  return { feasible: violations.length === 0, violations, stops, totalKm: +totalKm.toFixed(2), totalDriveMin: totalDrive, endMin: t };
+  return { feasible: violations.length === 0, violations, stops, totalKm: +totalKm.toFixed(2), emptyKm: +emptyKm.toFixed(2), peakUnits, totalDriveMin: totalDrive, endMin: t };
 }
 
 function fmt(min: number): string {
@@ -141,8 +177,10 @@ export class HeuristicRoutingEngine implements RoutingEngine {
     const working = teams.map((team) => ({ team, seq: [...(team.fixedStops ?? [])], fixedIds: new Set((team.fixedStops ?? []).map((s) => s.id)) }));
     const unassigned: Unassigned[] = [];
 
-    // 시간창 시작 → 큰 물품 우선 정렬 (결정적 결과를 위해 id 로 tie-break)
-    const sorted = [...deliveries].sort((a, b) => a.windowStartMin - b.windowStartMin || b.capacityUnits - a.capacityUnits || a.id.localeCompare(b.id));
+    // 배송 먼저 → 귀로 집하. 각각 시간창 시작 → 큰 물품 우선 (결정적 결과를 위해 id 로 tie-break)
+    const sorted = [...deliveries].sort(
+      (a, b) => Number(isPickup(a)) - Number(isPickup(b)) || a.windowStartMin - b.windowStartMin || b.capacityUnits - a.capacityUnits || a.id.localeCompare(b.id),
+    );
 
     for (const d of sorted) {
       let best: { w: (typeof working)[number]; pos: number; cost: number } | null = null;
@@ -155,6 +193,11 @@ export class HeuristicRoutingEngine implements RoutingEngine {
         const sv = staticViolations(w.team, d);
         if (sv.length) {
           sv.forEach((r) => reasons.add(r));
+          continue;
+        }
+        // 귀로 집하는 이미 배송하러 나가는 차량에만 결합한다 (집하만을 위한 빈 차 왕복은 만들지 않음)
+        if (isPickup(d) && !w.seq.some((x) => !isPickup(x))) {
+          reasons.add('귀로 집하를 결합할 배송 차량 없음');
           continue;
         }
         const baseSim = simulateRoute(w.team, w.seq, m);
@@ -181,10 +224,11 @@ export class HeuristicRoutingEngine implements RoutingEngine {
           teamKey: w.team.key,
           stops: sim.stops.map((s) => ({ ...s, fixed: w.fixedIds.has(s.deliveryId) })),
           totalKm: sim.totalKm,
+          emptyKm: sim.emptyKm,
           totalDriveMin: sim.totalDriveMin,
           startMin: sim.stops.length ? sim.stops[0]!.arrivalMin - sim.stops[0]!.legMin - sim.stops[0]!.waitMin : w.team.shiftStartMin,
           endMin: sim.endMin,
-          usedUnits: w.seq.reduce((s, x) => s + x.capacityUnits, 0),
+          usedUnits: sim.peakUnits,
           usedWeightKg: w.seq.reduce((s, x) => s + x.weightKg, 0),
         };
       });
@@ -208,10 +252,11 @@ export class HeuristicRoutingEngine implements RoutingEngine {
           teamKey: r.team.key,
           stops: sim.stops.map((s) => ({ ...s, fixed: true })),
           totalKm: sim.totalKm,
+          emptyKm: sim.emptyKm,
           totalDriveMin: sim.totalDriveMin,
           startMin: r.team.shiftStartMin,
           endMin: sim.endMin,
-          usedUnits: keep.reduce((s, x) => s + x.capacityUnits, 0),
+          usedUnits: sim.peakUnits,
           usedWeightKg: keep.reduce((s, x) => s + x.weightKg, 0),
         });
         teams.push({ ...r.team, fixedStops: [] });

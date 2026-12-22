@@ -34,3 +34,16 @@ test('잘못된 비밀번호는 로그인 실패', async ({ page }) => {
   await expect(page.locator('[role=alert]:not(#__next-route-announcer__)')).toBeVisible();
   await expect(page).toHaveURL(/\/login/);
 });
+
+test('공개 배송 일정: 로그인 없이 구 선택 + 희망 수령일 확인 (375px)', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('link', { name: '배송 가능 일정 보기' }).click();
+  await page.selectOption('#district', '해운대구');
+  await page.fill('#want', '2099-01-01');
+  await page.getByRole('button', { name: '일정 보기' }).click();
+  await expect(page.getByTestId('public-calendar')).toContainText('해운대구');
+  await expect(page.getByTestId('desired-result')).toContainText('열려 있습니다');
+  // 가로 스크롤 없이 모바일 폭에 맞는다
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+});

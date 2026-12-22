@@ -54,6 +54,13 @@ test('3. 고객: 예약 링크 → 현장조건 → 시간대 → 견적 → 결
   // 주소는 판매사가 입력해 두었으므로 현장조건 단계부터
   await page.getByTestId('site-next').click();
   await expect(page.getByTestId('slot-picker')).toBeVisible();
+  // 받고 싶은 날 직접 입력: 예약 범위 밖이면 이유 + 가까운 가능일 제시 → 대안 선택
+  await page.fill('#desired-date-input', '2099-01-01');
+  await expect(page.getByTestId('desired-date-result')).toContainText('열려 있습니다');
+  const alt = page.locator('[data-testid^="alt-"]').first();
+  const altDate = (await alt.getAttribute('data-testid'))!.slice(4);
+  await alt.click();
+  await expect(page.getByTestId(`date-${altDate}`)).toHaveAttribute('aria-selected', 'true');
   // 기사 1(팀 A, 08~18 근무)이 커버하는 오전/오후 시간대 선택
   const slot = page.locator('[data-testid="slot-09:00"]:not([disabled]), [data-testid="slot-12:00"]:not([disabled])').first();
   await slot.click();

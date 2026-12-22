@@ -12,6 +12,8 @@ import { GET as customerContext } from '@/app/api/customer/context/route';
 import { POST as paymentsCreate } from '@/app/api/payments/create/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { POST as adminPlan } from '@/app/api/admin/routes/plan/route';
+import { GET as publicAvailability } from '@/app/api/public/availability/route';
+import { POST as merchantPickup } from '@/app/api/merchant/shipments/[id]/pickup/route';
 import { call, loginAs, makeBookableShipment, type Session } from './helpers';
 import { createBooking, createHold, createQuote } from '@/server/modules/booking/booking.service';
 import { firstFittingSlot } from './helpers';
@@ -138,5 +140,29 @@ describe('개인정보 최소화', () => {
     }
     const audits = await getDb().select().from(auditLogs).limit(2000);
     for (const a of audits) expect(JSON.stringify(a.metadata ?? {})).not.toMatch(/01[016789]\d{7,8}/);
+  });
+});
+
+describe('공개 배송 일정 / 귀로 집하 API', () => {
+  it('공개 일정은 로그인 없이 조회되고 상태만 노출한다 (고객·수량 정보 없음)', async () => {
+    const r = await call(publicAvailability, { path: '/api/public/availability?district=' + encodeURIComponent('해운대구') });
+    expect(r.status).toBe(200);
+    const data = r.json!.data as { district: string; days: Array<{ date: string; windows: Array<Record<string, unknown>> }> };
+    expect(data.district).toBe('해운대구');
+    expect(data.days.length).toBeGreaterThan(0);
+    for (const w of data.days.flatMap((d) => d.windows)) {
+      expect(Object.keys(w).sort()).toEqual(['status', 'windowEnd', 'windowStart']);
+      expect(['OPEN', 'LOW', 'FULL']).toContain(w.status);
+    }
+    // 서비스 권역 밖/미지정이면 일정 없이 구 목록만
+    const none = await call(publicAvailability, { path: '/api/public/availability?district=' + encodeURIComponent('강남구') });
+    expect((none.json!.data as { days: unknown[]; districts: string[] }).days).toEqual([]);
+  });
+  it('귀로 집하 요청은 자기 배송 건만 가능하다', async () => {
+    const body = { pickupDate: '2099-01-01', windowStart: '13:00', windowEnd: '18:00', roadAddress: '부산광역시 해운대구 출고로 1' };
+    const r = await call(merchantPickup, { cookie: merchantB.cookie, body, params: { id: orderOfA.shipmentId } });
+    expect([403, 404, 409]).toContain(r.status);
+    const anon = await call(merchantPickup, { body, params: { id: orderOfA.shipmentId } });
+    expect(anon.status).toBe(401);
   });
 });

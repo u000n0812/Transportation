@@ -95,3 +95,41 @@ export function EtaAndLinkActions({ shipmentId, canEditEta, etaEndpoint, linkEnd
     </section>
   );
 }
+
+/**
+ * 귀로 집하 요청: 판매사 출고지까지 배송 차량이 돌아오는 길에 들러 상품을 싣고 거점으로 입고.
+ * 해당 지역에 그날 배송이 있어야 결합되며, 결합 여부는 배차 확정 후 확인된다.
+ */
+export function PickupRequestForm({ shipmentId, minDate }: { shipmentId: string; minDate: string }) {
+  const [form, setForm] = useState({ pickupDate: minDate, windowStart: '13:00', windowEnd: '18:00', roadAddress: '', detailAddress: '' });
+  const [msg, setMsg] = useState<string | null>(null);
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value });
+  return (
+    <section className="card space-y-2" data-testid="pickup-request">
+      <h3 className="font-semibold">귀로 집하 요청 (출고지 → 거점)</h3>
+      <p className="text-xs text-slate-500">그 지역에 배송하러 간 차량이 돌아오는 길에 들러 싣고 옵니다. 빈 차 복귀를 줄이는 대신 집하 시간대는 오후 위주로 넓게 잡아 주세요.</p>
+      <div className="grid grid-cols-3 gap-2">
+        <input aria-label="집하일" type="date" min={minDate} className="input" value={form.pickupDate} onChange={set('pickupDate')} />
+        <input aria-label="집하 시작" type="time" className="input" value={form.windowStart} onChange={set('windowStart')} />
+        <input aria-label="집하 종료" type="time" className="input" value={form.windowEnd} onChange={set('windowEnd')} />
+      </div>
+      <input aria-label="출고지 도로명 주소" placeholder="출고지 도로명 주소 (부산)" className="input" value={form.roadAddress} onChange={set('roadAddress')} />
+      <input aria-label="출고지 상세 주소" placeholder="상세 주소 (동/호, 출고장 위치)" className="input" value={form.detailAddress} onChange={set('detailAddress')} />
+      <button
+        className="btn-primary btn-sm"
+        disabled={!form.roadAddress}
+        onClick={async () => {
+          const r = await api<{ pickupDate: string; window: string; district: string }>(`/api/merchant/shipments/${shipmentId}/pickup`, { body: { ...form, detailAddress: form.detailAddress || null } });
+          setMsg(r.ok ? `집하 요청 완료: ${r.data.pickupDate} ${r.data.window} · ${r.data.district}` : errorText(r));
+        }}
+      >
+        집하 요청
+      </button>
+      {msg && (
+        <p role="status" className="text-sm">
+          {msg}
+        </p>
+      )}
+    </section>
+  );
+}

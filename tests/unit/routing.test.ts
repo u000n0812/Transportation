@@ -93,3 +93,49 @@ describe('HeuristicRoutingEngine', () => {
     expect(r.routes.flatMap((x) => x.stops.map((s) => s.deliveryId)).sort()).toEqual(['a', 'b', 'c', 'n']);
   });
 });
+
+describe('귀로 집하 (backhaul)', () => {
+  const engine = new HeuristicRoutingEngine();
+  // pts[1] 해운대 쪽(먼 곳), pts[2] 그 인근 → 해운대 배송 후 인근 출고지에서 싣고 복귀
+  const pickup = (id: string, p: number, ws: number, we: number, extra: Partial<RoutingDelivery> = {}) => delivery(id, p, ws, we, { kind: 'PICKUP', ...extra });
+
+  it('배송만 있는 route 는 마지막 배송지 → 거점 구간이 모두 공차 km', () => {
+    const sim = simulateRoute(team('A'), [delivery('d', 1, 9, 12)], matrix);
+    expect(sim.emptyKm).toBeCloseTo(matrix.km(pts[1]!, depot), 1);
+  });
+
+  it('배송 후 집하를 결합하면 공차는 배송지 → 출고지 짧은 구간만 남는다', () => {
+    const before = simulateRoute(team('A'), [delivery('d', 1, 9, 12)], matrix);
+    const after = simulateRoute(team('A'), [delivery('d', 1, 9, 12), pickup('p', 2, 10, 18)], matrix);
+    expect(after.feasible).toBe(true);
+    expect(after.emptyKm).toBeCloseTo(matrix.km(pts[1]!, pts[2]!), 1);
+    expect(after.emptyKm).toBeLessThan(before.emptyKm / 2);
+  });
+
+  it('적재량은 구간별로 계산: 배송으로 비운 공간에 집하 물품을 싣는다', () => {
+    const t = team('A', { vehicle: { maxCapacityUnits: 4, maxWeightKg: 1000, vehicleClass: 'TRUCK_1T' } });
+    // 출발 4U → 배송 후 0U → 집하 4U: 가능
+    const ok = simulateRoute(t, [delivery('d', 1, 9, 12, { capacityUnits: 4 }), pickup('p', 2, 10, 18, { capacityUnits: 4 })], matrix);
+    expect(ok.feasible).toBe(true);
+    expect(ok.peakUnits).toBe(4);
+    // 집하를 먼저 하면 4U + 4U = 8U → 초과
+    const bad = simulateRoute(t, [pickup('p', 2, 8, 18, { capacityUnits: 4 }), delivery('d', 1, 9, 12, { capacityUnits: 4 })], matrix);
+    expect(bad.violations.join()).toContain('capacity');
+  });
+
+  it('엔진은 집하를 근처에 배송하러 간 차량의 귀로에 결합한다', () => {
+    const r = engine.plan([delivery('far', 1, 9, 12), delivery('near', 4, 9, 12), pickup('p', 2, 12, 18)], [team('A'), team('B')], matrix);
+    expect(r.unassigned).toEqual([]);
+    const withPickup = r.routes.find((x) => x.stops.some((s) => s.deliveryId === 'p'))!;
+    const ids = withPickup.stops.map((s) => s.deliveryId);
+    // 집하는 배송 뒤(귀로)에 위치
+    expect(ids.indexOf('p')).toBe(ids.length - 1);
+    expect(ids).toContain('far');
+  });
+
+  it('배송 차량이 없는 날의 집하는 빈 차 전용 운행을 만들지 않고 미배정으로 남긴다', () => {
+    const r = engine.plan([pickup('p', 2, 9, 18)], [team('A')], matrix);
+    expect(r.routes).toEqual([]);
+    expect(r.unassigned[0]!.reasons.join()).toContain('귀로 집하');
+  });
+});

@@ -35,6 +35,7 @@ import { createBooking, createHold, createQuote, saveSiteConditions } from '../m
 import { confirmPayment, createPayment } from '../modules/payments/payment.service';
 import { inspectShipment, markArrived } from '../modules/inbound/inbound.service';
 import { planRoutes } from '../modules/dispatch/dispatch.service';
+import { requestPickup } from '../modules/inbound/pickup.service';
 import { arriveStop, completeStop, failStop, startInstall, startRoute } from '../modules/driver/driver.service';
 import { createClaim } from '../modules/claims/claim.service';
 import type { SiteConditions } from '../db/schema';
@@ -362,7 +363,10 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
     void inb1;
     const inb2 = await order(0, [['SOFA-3P', 1]], 5, addDays(today, 3), 'MEDIUM');
     await customerBooks(inb2.bookingToken, addDays(today, 6), '12:00', SITE_EASY);
-    await order(2, [['CABINET-3', 2]], 6, addDays(today, 1), 'HIGH');
+    const pu = await order(2, [['CABINET-3', 2]], 6, addDays(today, 1), 'HIGH');
+    // 귀로 집하 샘플: 내일 판매사 출고지(해운대구)에서 배송 차량이 돌아오는 길에 싣고 거점 입고
+    await requestPickup(admin, pu.shipmentId, { pickupDate: addDays(today, 1), windowStart: '12:00', windowEnd: '18:00', roadAddress: '부산광역시 해운대구 센텀중앙로 1 (샘플 출고지)', detailAddress: '샘플 창고 1층' });
+    await planRoutes(admin, addDays(today, 1), 'plan');
 
     // ---------------- 6) 입고 미확정(LOW) 2건, 검수 대기 1건, 검수 파손 1건
     await order(0, [['TABLE-4P', 1]], 7, addDays(today, 5), 'LOW');

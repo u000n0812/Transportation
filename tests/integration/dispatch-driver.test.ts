@@ -1,14 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { and, eq, inArray } from 'drizzle-orm';
 import { closeDb, getDb } from '@/server/db/client';
-import { bookings, deliveryTeams, proofsOfDelivery, routeStops, routes, shipmentExceptions, shipments, shipmentStatusHistory } from '@/server/db/schema';
+import { bookings, deliveryTeams, inboundPickups, proofsOfDelivery, routeStops, routes, shipmentExceptions, shipments, shipmentStatusHistory } from '@/server/db/schema';
+import { createOrder } from '@/server/modules/merchants/merchant.service';
+import { requestPickup } from '@/server/modules/inbound/pickup.service';
+import { getDispatchBoard } from '@/server/modules/dispatch/dispatch.service';
 import { createBooking, createHold, createQuote } from '@/server/modules/booking/booking.service';
 import { confirmPayment, createPayment } from '@/server/modules/payments/payment.service';
 import { assignShipmentToTeam, planRoutes, setStopLocked } from '@/server/modules/dispatch/dispatch.service';
 import { arriveStop, completeStop, failStop, getDriverRoutes, startRoute } from '@/server/modules/driver/driver.service';
 import { getBookingContext, listAvailableSlots } from '@/server/modules/booking/booking.service';
 import { AppError } from '@/server/lib/errors';
-import { loginAs, makeBookableShipment, type Session } from './helpers';
+import { loginAs, makeBookableShipment, uniq, type Session } from './helpers';
 
 let merchant: Session;
 let admin: Session;
@@ -135,5 +138,56 @@ describe('배차 → 기사 배송 완료/실패', () => {
     const o = await makeBookableShipment(merchant, admin);
     const [t] = await getDb().select().from(deliveryTeams).limit(1);
     await expect(assignShipmentToTeam(admin.actor, o.shipmentId, t!.id)).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+});
+
+describe('귀로 집하 (빈 차 복귀 방지)', () => {
+  it('판매사 집하 요청 → 같은 날 그 지역 배송 차량의 귀로에 결합 → 기사 집하 완료', async () => {
+    const d = await bookConfirmed();
+    // 아직 거점에 입고되지 않은 다른 주문: 판매사 출고지(해운대구)에서 집하
+    const o = await createOrder(merchant.actor, {
+      merchantOrderNo: uniq('PU'),
+      customerName: '테스트고객',
+      customerPhone: `0109${String(Math.floor(Math.random() * 1e7)).padStart(7, '0')}`,
+      items: [{ merchantSku: 'TABLE-4P', quantity: 1 }],
+      destination: { roadAddress: '부산광역시 수영구 테스트로 10', detailAddress: '1층', postalCode: null },
+      inboundEta: null,
+      inboundEtaConfidence: null,
+      requestedDate: null,
+      specialNotes: null,
+    });
+    const [before] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));
+    // 서비스 권역 밖 출고지는 거절
+    await expect(requestPickup(merchant.actor, o.shipmentId, { pickupDate: d.slot.date, windowStart: '09:00', windowEnd: '18:00', roadAddress: '서울특별시 강남구 테스트로 1' })).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    const req = await requestPickup(merchant.actor, o.shipmentId, { pickupDate: d.slot.date, windowStart: '09:00', windowEnd: '18:00', roadAddress: '부산광역시 해운대구 출고로 7', detailAddress: '물류창고 2동' });
+    expect(req.district).toBe('해운대구');
+
+    const res = await planRoutes(admin.actor, d.slot.date, 'plan');
+    const [stop] = await getDb().select().from(routeStops).where(eq(routeStops.pickupId, req.id));
+    expect(res.unassigned.find((u) => u.deliveryId === req.id)).toBeUndefined();
+    expect(res.pickupsPlaced).toBeGreaterThanOrEqual(1);
+    if (!stop) throw new Error('집하 stop 이 생성되지 않음');
+    expect(stop.kind).toBe('PICKUP');
+    expect(stop.bookingId).toBeNull();
+    const routeStopsAll = await getDb().select().from(routeStops).where(and(eq(routeStops.routeId, stop.routeId), inArray(routeStops.status, ['PENDING'])));
+    // 집하가 있는 route 에는 반드시 배송 stop 이 있다
+    expect(routeStopsAll.some((x) => x.kind === 'DELIVERY')).toBe(true);
+    const [r] = await getDb().select().from(routes).where(eq(routes.id, stop.routeId));
+    expect(r!.baselineEmptyKm).toBeGreaterThanOrEqual(r!.plannedEmptyKm);
+    const board = await getDispatchBoard(d.slot.date);
+    expect(board.backhaul.pickupsOnRoute).toBeGreaterThanOrEqual(1);
+    expect(board.pickups.some((p) => p.id === req.id)).toBe(false);
+
+    if (r!.status === 'PLANNED') await startRoute(admin.actor, r!.id);
+    // 출발 시 집하 상품은 상차/배송 상태로 바뀌지 않는다
+    const [mid] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));
+    expect(mid!.status).toBe(before!.status);
+    await arriveStop(admin.actor, stop.id);
+    await completeStop(admin.actor, stop.id, { receiverName: '출고담당', receiverConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
+    const [p] = await getDb().select().from(inboundPickups).where(eq(inboundPickups.id, req.id));
+    expect(p!.status).toBe('PICKED_UP');
+    const [after] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));
+    // 거점 도착/검수는 기존 입고 흐름에서 처리
+    expect(after!.status).toBe(before!.status);
   });
 });

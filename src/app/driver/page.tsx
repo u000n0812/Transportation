@@ -66,11 +66,12 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
                 <StopCard
                   key={s.id}
                   routeStarted={r.status === 'IN_PROGRESS'}
-                  requiresInstall={Boolean(s.site?.installationRequested)}
+                  requiresInstall={s.kind === 'DELIVERY' && Boolean(s.site?.installationRequested)}
                   stop={{
                     id: s.id,
                     sequence: s.sequence,
                     status: s.status,
+                    kind: s.kind,
                     shipmentId: s.shipmentId,
                     shipmentCode: s.shipmentCode,
                     shipmentStatus: s.shipmentStatus,
@@ -80,7 +81,7 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
                     entranceInfo: s.entranceInfo,
                     items: s.items,
                     requiredWorkers: s.requiredWorkers,
-                    siteText: siteText(s.site),
+                    siteText: s.kind === 'PICKUP' ? '출고지 상차' : siteText(s.site),
                     window: s.window,
                     plannedArrival: formatSeoulTime(s.plannedArrivalAt),
                     failReason: s.failReason,

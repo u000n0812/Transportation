@@ -15,9 +15,14 @@ export default async function Home() {
       <div className="card mt-6 space-y-2 text-sm">
         <p>고객은 판매업체가 보낸 <b>예약 링크</b>로 배송일·시간대를 선택합니다.</p>
         <p>판매업체·기사·운영자는 로그인 후 이용합니다.</p>
-        <Link href="/login" className="btn-primary mt-2">
-          로그인
-        </Link>
+        <div className="flex gap-2 pt-2">
+          <Link href="/schedule" className="btn-secondary">
+            배송 가능 일정 보기
+          </Link>
+          <Link href="/login" className="btn-primary">
+            로그인
+          </Link>
+        </div>
       </div>
     </main>
   );

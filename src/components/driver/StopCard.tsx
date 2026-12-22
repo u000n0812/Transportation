@@ -8,6 +8,8 @@ export type StopView = {
   id: string;
   sequence: number;
   status: string;
+  /** DELIVERY | PICKUP(귀로 집하) */
+  kind: string;
   shipmentId: string;
   shipmentCode: string;
   shipmentStatus: string;
@@ -72,6 +74,7 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
   }
 
   const done = stop.status === 'COMPLETED' || stop.status === 'FAILED';
+  const pickup = stop.kind === 'PICKUP';
   return (
     <li className={`card ${done ? 'opacity-70' : ''}`} data-testid={`stop-${stop.shipmentCode}`}>
       <div className="flex items-start justify-between gap-2">
@@ -79,6 +82,11 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
           <div className="text-xs text-slate-500">
             #{stop.sequence} · {stop.window} · 예상 {stop.plannedArrival}
           </div>
+          {pickup && (
+            <span className="mt-0.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800" data-testid="pickup-badge">
+              귀로 집하 · 싣고 거점 복귀
+            </span>
+          )}
           <div className="font-semibold">{stop.address}</div>
           <div className="text-sm">
             {stop.customerName}{' '}
@@ -111,7 +119,7 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
               도착
             </button>
           )}
-          {stop.status === 'ARRIVED' && requiresInstall && (
+          {stop.status === 'ARRIVED' && requiresInstall && !pickup && (
             <button className="btn-secondary btn-sm" disabled={busy} onClick={() => call(`/api/driver/stops/${stop.id}/install`)}>
               설치 시작
             </button>
@@ -121,9 +129,9 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
               완료 처리
             </button>
           )}
-          {stop.shipmentStatus !== 'ALLOCATED' && (
+          {(pickup || stop.shipmentStatus !== 'ALLOCATED') && (
             <button className="btn-danger btn-sm" onClick={() => setMode('fail')}>
-              배송 실패
+              {pickup ? '집하 실패' : '배송 실패'}
             </button>
           )}
           <button className="btn-secondary btn-sm" onClick={() => setMode('exception')}>
@@ -136,12 +144,12 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
       {mode === 'complete' && (
         <div className="mt-3 space-y-2 rounded-lg bg-slate-50 p-3">
           <label className="label" htmlFor={`recv-${stop.id}`}>
-            수령인
+            {pickup ? '인계자 (출고 담당)' : '수령인'}
           </label>
           <input id={`recv-${stop.id}`} className="input" value={receiver} onChange={(e) => setReceiver(e.target.value)} />
           <div>
             <label className="label" htmlFor={`photo-${stop.id}`}>
-              배송 완료 사진 (1장 이상 필수)
+              {pickup ? '집하(상차) 사진' : '배송 완료 사진'} (1장 이상 필수)
             </label>
             <input
               id={`photo-${stop.id}`}
@@ -166,13 +174,13 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
               <input type="checkbox" checked={mockPhoto} onChange={(e) => setMockPhoto(e.target.checked)} data-testid="mock-photo" /> 개발용 mock 사진 사용
             </label>
           </div>
-          {requiresInstall && (
+          {requiresInstall && !pickup && (
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={install} onChange={(e) => setInstall(e.target.checked)} /> 설치 완료
             </label>
           )}
           <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} data-testid="receiver-confirm" /> 고객 수령 확인
+            <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} data-testid="receiver-confirm" /> {pickup ? '상품 인수 확인' : '고객 수령 확인'}
           </label>
           <button
             className="btn-primary w-full"
@@ -184,11 +192,11 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
                 receiverConfirmed: confirmed,
                 photoFileIds: photoId ? [photoId] : [],
                 mockPhoto,
-                installationCompleted: install,
+                installationCompleted: install && !pickup,
               })
             }
           >
-            배송 완료
+            {pickup ? '집하 완료' : '배송 완료'}
           </button>
         </div>
       )}

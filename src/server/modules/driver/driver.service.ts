@@ -8,6 +8,8 @@ import {
   deliveryTeams,
   driverLocations,
   drivers,
+  inboundPickups,
+  merchants,
   inventoryUnits,
   locationConsents,
   merchantProducts,
@@ -69,12 +71,14 @@ export async function getDriverRoutes(actor: Actor, date: string) {
   const out = [];
   for (const { r, v } of routeRows) {
     const stops = await db
-      .select({ st: routeStops, s: shipments, a: addresses, c: customers, b: bookings })
+      .select({ st: routeStops, s: shipments, a: addresses, c: customers, b: bookings, p: inboundPickups, m: merchants })
       .from(routeStops)
       .innerJoin(shipments, eq(shipments.id, routeStops.shipmentId))
       .innerJoin(customers, eq(customers.id, shipments.customerId))
+      .innerJoin(merchants, eq(merchants.id, shipments.merchantId))
       .leftJoin(addresses, eq(addresses.id, shipments.addressId))
       .leftJoin(bookings, eq(bookings.id, routeStops.bookingId))
+      .leftJoin(inboundPickups, eq(inboundPickups.id, routeStops.pickupId))
       .where(and(eq(routeStops.routeId, r.id), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING', 'COMPLETED', 'FAILED'])))
       .orderBy(asc(routeStops.sequence));
     const itemRows = stops.length
@@ -92,21 +96,23 @@ export async function getDriverRoutes(actor: Actor, date: string) {
       plannedStartAt: r.plannedStartAt,
       plannedEndAt: r.plannedEndAt,
       distanceKm: r.plannedDistanceKm,
-      stops: stops.map(({ st, s, a, c, b }) => ({
+      stops: stops.map(({ st, s, a, c, b, p, m }) => ({
         id: st.id,
         sequence: st.sequence,
         status: st.status,
+        kind: st.kind,
         shipmentId: s.id,
         shipmentCode: s.code,
         shipmentStatus: s.status,
-        customerName: a?.recipientName ?? c.name,
-        phone: decryptPII(a?.recipientPhoneEnc) ?? decryptPII(c.phoneEnc),
-        address: a ? `${a.roadAddress} ${decryptPII(a.detailEnc) ?? ''}`.trim() : '-',
-        entranceInfo: decryptPII(a?.entranceInfoEnc),
+        // 귀로 집하 stop 은 고객이 아닌 판매사 출고지를 안내한다 (고객 연락처 비노출)
+        customerName: p ? `${m.name} 출고지 (집하)` : (a?.recipientName ?? c.name),
+        phone: p ? null : (decryptPII(a?.recipientPhoneEnc) ?? decryptPII(c.phoneEnc)),
+        address: p ? `${p.roadAddress} ${decryptPII(p.detailEnc) ?? ''}`.trim() : a ? `${a.roadAddress} ${decryptPII(a.detailEnc) ?? ''}`.trim() : '-',
+        entranceInfo: p ? null : decryptPII(a?.entranceInfoEnc),
         items: itemRows.filter((i) => i.shipmentId === s.id).map((i) => `${i.name} x${i.qty}`),
         requiredWorkers: s.requiredWorkers,
         site: s.siteConditions,
-        window: b ? `${b.windowStart}-${b.windowEnd}` : '-',
+        window: p ? `${p.windowStart}-${p.windowEnd}` : b ? `${b.windowStart}-${b.windowEnd}` : '-',
         plannedArrivalAt: st.plannedArrivalAt,
         actualArrivalAt: st.actualArrivalAt,
         completedAt: st.completedAt,
@@ -129,7 +135,10 @@ export async function startRoute(actor: Actor, routeId: string) {
     await guardRouteDate(route.date);
     if (route.status !== 'PLANNED') throw new AppError('CONFLICT', '이미 시작되었거나 종료된 route 입니다.');
     await tx.update(routes).set({ status: 'IN_PROGRESS', actualStartedAt: now() }).where(eq(routes.id, routeId));
-    const stops = await tx.select().from(routeStops).where(and(eq(routeStops.routeId, routeId), eq(routeStops.status, 'PENDING'))).orderBy(asc(routeStops.sequence));
+    const all = await tx.select().from(routeStops).where(and(eq(routeStops.routeId, routeId), eq(routeStops.status, 'PENDING'))).orderBy(asc(routeStops.sequence));
+    for (const st of all.filter((x) => x.kind === 'PICKUP')) await tx.update(routeStops).set({ locked: true }).where(eq(routeStops.id, st.id));
+    // 상차는 배송 물품만. 귀로 집하 물품은 출고지에서 싣는다
+    const stops = all.filter((x) => x.kind === 'DELIVERY');
     for (const st of stops) {
       await transitionShipment(tx, st.shipmentId, 'LOADING', actor, { reason: '상차' });
       await tx.update(inventoryUnits).set({ status: 'LOADED', releasedAt: now() }).where(eq(inventoryUnits.shipmentId, st.shipmentId));
@@ -148,6 +157,10 @@ export async function arriveStop(actor: Actor, stopId: string) {
   return getDb().transaction(async (tx) => {
     const { st } = await loadStopForActor(tx, stopId, actor);
     if (st.status !== 'PENDING') throw new AppError('CONFLICT', '대기 중인 배송지가 아닙니다.');
+    if (st.kind === 'PICKUP') {
+      await tx.update(routeStops).set({ status: 'ARRIVED', actualArrivalAt: now() }).where(eq(routeStops.id, st.id));
+      return { ok: true };
+    }
     await transitionShipment(tx, st.shipmentId, 'ARRIVED', actor, { reason: '현장 도착' });
     await tx.update(routeStops).set({ status: 'ARRIVED', actualArrivalAt: now() }).where(eq(routeStops.id, st.id));
     return { ok: true };
@@ -158,6 +171,7 @@ export async function startInstall(actor: Actor, stopId: string) {
   return getDb().transaction(async (tx) => {
     const { st } = await loadStopForActor(tx, stopId, actor);
     if (st.status !== 'ARRIVED') throw new AppError('CONFLICT', '도착 후 설치를 시작할 수 있습니다.');
+    if (st.kind === 'PICKUP') throw new AppError('CONFLICT', '집하 stop 에는 설치 단계가 없습니다.');
     await transitionShipment(tx, st.shipmentId, 'INSTALLING', actor, { reason: '설치 시작' });
     await tx.update(routeStops).set({ status: 'INSTALLING' }).where(eq(routeStops.id, st.id));
     return { ok: true };
@@ -183,6 +197,7 @@ export async function completeStop(actor: Actor, stopId: string, input: z.infer<
   return getDb().transaction(async (tx) => {
     const { st, route } = await loadStopForActor(tx, stopId, actor);
     if (!['ARRIVED', 'INSTALLING'].includes(st.status)) throw new AppError('CONFLICT', '현장 도착 후 완료 처리할 수 있습니다.');
+    if (st.kind === 'PICKUP') return completePickupStop(tx, actor, st, route.id, input);
     const photos = [...input.photoFileIds];
     if (input.mockPhoto) photos.push((await createMockPhoto(tx, { purpose: 'DELIVERY', shipmentId: st.shipmentId, uploadedBy: actor.userId })).id);
     // 완료 증빙: 사진 1장 이상(실사진 또는 mock 사진) 필수
@@ -210,6 +225,19 @@ export async function completeStop(actor: Actor, stopId: string, input: z.infer<
     await maybeCompleteRoute(tx, route.id);
     return { ok: true };
   });
+}
+
+/** 귀로 집하 완료: 출고 담당자 인계 확인 + 사진. 상품은 차량에 실려 거점으로 이동하며, 거점 도착/검수는 기존 입고 흐름으로 처리 */
+async function completePickupStop(tx: Tx, actor: Actor, st: typeof routeStops.$inferSelect, routeId: string, input: z.infer<typeof CompleteStopSchema>) {
+  const photos = [...input.photoFileIds];
+  if (input.mockPhoto) photos.push((await createMockPhoto(tx, { purpose: 'DELIVERY', shipmentId: st.shipmentId, uploadedBy: actor.userId })).id);
+  if (photos.length === 0) throw new AppError('VALIDATION_ERROR', '집하 사진을 1장 이상 첨부해 주세요.');
+  const t = now();
+  await tx.update(routeStops).set({ status: 'COMPLETED', completedAt: t }).where(eq(routeStops.id, st.id));
+  await tx.update(inboundPickups).set({ status: 'PICKED_UP', pickedUpAt: t, updatedAt: t }).where(eq(inboundPickups.id, st.pickupId!));
+  await audit(tx, actor, 'pickup.complete', 'route_stop', st.id, { photos: photos.length, handedOverBy: input.receiverName });
+  await maybeCompleteRoute(tx, routeId);
+  return { ok: true };
 }
 
 export const FailStopSchema = z.object({
@@ -241,6 +269,16 @@ export async function failStop(actor: Actor, stopId: string, input: z.infer<type
   return getDb().transaction(async (tx) => {
     const { st, route } = await loadStopForActor(tx, stopId, actor);
     if (!['PENDING', 'ARRIVED', 'INSTALLING'].includes(st.status)) throw new AppError('CONFLICT', '이미 처리된 배송지입니다.');
+    if (st.kind === 'PICKUP') {
+      // 집하 실패: 상품 상태는 입고 전 그대로. 집하 요청만 실패로 남겨 판매사/운영이 재요청한다
+      if (route.status !== 'IN_PROGRESS') throw new AppError('CONFLICT', '배송 출발 후 실패 처리할 수 있습니다.');
+      const note = `${FAIL_REASON_LABELS[input.reason]} ${input.note ?? ''}`.trim();
+      await tx.update(routeStops).set({ status: 'FAILED', failReason: input.reason, failNote: input.note ?? null, completedAt: now() }).where(eq(routeStops.id, st.id));
+      await tx.update(inboundPickups).set({ status: 'FAILED', failNote: note, updatedAt: now() }).where(eq(inboundPickups.id, st.pickupId!));
+      await audit(tx, actor, 'pickup.fail', 'route_stop', st.id, { reason: input.reason });
+      await maybeCompleteRoute(tx, route.id);
+      return { ok: true };
+    }
     const [s] = await tx.select({ status: shipments.status }).from(shipments).where(eq(shipments.id, st.shipmentId));
     if (s?.status === 'ALLOCATED') throw new AppError('CONFLICT', '배송 출발 후 실패 처리할 수 있습니다.');
     await transitionShipment(tx, st.shipmentId, 'DELIVERY_FAILED', actor, { reason: FAIL_REASON_LABELS[input.reason], metadata: { failReason: input.reason } });

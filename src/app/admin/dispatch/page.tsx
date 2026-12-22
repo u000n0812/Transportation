@@ -28,6 +28,27 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
       <div className="mb-4">
         <PlanButtons date={date} />
       </div>
+      <section className="card mb-4 grid grid-cols-2 gap-2 text-sm sm:grid-cols-4" data-testid="backhaul-summary">
+        <div>
+          <div className="text-xs text-slate-500">공차 km (집하 결합 후)</div>
+          <div className="text-lg font-bold">{board.backhaul.emptyKm}km</div>
+        </div>
+        <div>
+          <div className="text-xs text-slate-500">집하 없이 복귀했다면</div>
+          <div className="text-lg font-bold text-slate-500">{board.backhaul.baselineEmptyKm}km</div>
+        </div>
+        <div>
+          <div className="text-xs text-slate-500">빈 차 운행 절감</div>
+          <div className="text-lg font-bold text-emerald-700" data-testid="backhaul-saved">
+            {board.backhaul.savedKm}km
+          </div>
+        </div>
+        <div>
+          <div className="text-xs text-slate-500">결합된 귀로 집하</div>
+          <div className="text-lg font-bold">{board.backhaul.pickupsOnRoute}건</div>
+        </div>
+        <p className="col-span-full text-xs text-slate-400">공차 km = 적재량 0 상태로 달린 거리 (mock 거리행렬 기준 계획값). 집하는 그 지역에 배송하러 나간 차량에만 결합합니다.</p>
+      </section>
       <div className="grid gap-4 lg:grid-cols-4">
         <section className="card lg:col-span-1" data-testid="unassigned">
           <h2 className="mb-2 font-semibold">미배차 ({board.unassigned.length})</h2>
@@ -45,6 +66,21 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
                   {u.district ?? u.zone} · {u.units}U · {u.weightKg}kg · {u.workers}명{u.install ? ' · 설치' : ''}
                 </div>
                 {u.ready ? <AssignControl shipmentId={u.shipmentId} teams={teamOptions} /> : <Badge tone="amber">입고 전 ({u.status})</Badge>}
+              </li>
+            ))}
+          </ul>
+          <h2 className="mb-2 mt-4 font-semibold">미결합 귀로 집하 ({board.pickups.length})</h2>
+          {board.pickups.length === 0 && <Empty>없음</Empty>}
+          <ul className="space-y-2" data-testid="pending-pickups">
+            {board.pickups.map((p) => (
+              <li key={p.id} className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-sm">
+                <div className="flex justify-between">
+                  <span className="font-mono">{p.code}</span>
+                  <span className="text-xs">{p.window}</span>
+                </div>
+                <div className="text-xs text-slate-500">
+                  {p.district} 출고지 · {p.units}U · 자동 배차 시 그 지역 배송 차량에 결합
+                </div>
               </li>
             ))}
           </ul>
@@ -74,12 +110,14 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
               {t.route ? (
                 <>
                   <p className="mt-1 text-xs text-slate-500">
-                    {formatSeoulTime(t.route.plannedStartAt)} → {formatSeoulTime(t.route.plannedEndAt)} · {t.route.distanceKm.toFixed(1)}km (mock 거리행렬)
+                    {formatSeoulTime(t.route.plannedStartAt)} → {formatSeoulTime(t.route.plannedEndAt)} · {t.route.distanceKm.toFixed(1)}km (mock 거리행렬) · 공차 {t.route.emptyKm.toFixed(1)}km
+                    {t.route.baselineEmptyKm > t.route.emptyKm ? ` (집하 없이 ${t.route.baselineEmptyKm.toFixed(1)}km)` : ''}
                   </p>
                   <ol className="mt-2 space-y-1">
                     {t.route.stops.map((s) => (
                       <li key={s.id} className={`flex flex-wrap items-center gap-2 rounded border px-2 py-1 text-sm ${s.warning ? 'border-rose-300 bg-rose-50' : 'border-slate-200'}`}>
                         <span className="w-6 text-center font-bold">{s.sequence}</span>
+                        {s.kind === 'PICKUP' && <Badge tone="amber">귀로 집하</Badge>}
                         <Link className="font-mono text-brand-700" href={`/admin/shipments/${s.shipmentId}`}>
                           {s.code}
                         </Link>

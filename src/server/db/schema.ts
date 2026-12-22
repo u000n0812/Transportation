@@ -10,6 +10,7 @@
  */
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   bigserial,
   boolean,
   check,
@@ -80,6 +81,9 @@ export const bookingStatusEnum = pgEnum('booking_status', ['PENDING_PAYMENT', 'C
 export const paymentStatusEnum = pgEnum('payment_status', ['READY', 'CONFIRMED', 'FAILED', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED']);
 export const routeStatusEnum = pgEnum('route_status', ['PLANNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']);
 export const stopStatusEnum = pgEnum('stop_status', ['PENDING', 'ARRIVED', 'INSTALLING', 'COMPLETED', 'FAILED', 'REMOVED']);
+/** route stop 종류: 고객 배송 / 귀로 집하(판매사 출고지 → 거점) */
+export const stopKindEnum = pgEnum('stop_kind', ['DELIVERY', 'PICKUP']);
+export const pickupStatusEnum = pgEnum('pickup_status', ['REQUESTED', 'PICKED_UP', 'FAILED', 'CANCELLED']);
 export const failReasonEnum = pgEnum('fail_reason', [
   'CUSTOMER_ABSENT',
   'ACCESS_PROBLEM',
@@ -726,6 +730,10 @@ export const routes = pgTable(
     plannedEndAt: ts('planned_end_at'),
     plannedDistanceKm: doublePrecision('planned_distance_km').notNull().default(0),
     plannedDurationMin: integer('planned_duration_min').notNull().default(0),
+    /** 계획상 빈 차(적재 0)로 달린 거리. 귀로 집하로 줄이는 것이 목표 */
+    plannedEmptyKm: doublePrecision('planned_empty_km').notNull().default(0),
+    /** 같은 배송만 하고 귀로 집하가 없었다면의 공차 km (절감 효과 비교 기준) */
+    baselineEmptyKm: doublePrecision('baseline_empty_km').notNull().default(0),
     actualStartedAt: ts('actual_started_at'),
     completedAt: ts('completed_at'),
     createdAt: createdAt(),
@@ -744,6 +752,9 @@ export const routeStops = pgTable(
       .notNull()
       .references(() => shipments.id),
     bookingId: uuid('booking_id').references(() => bookings.id),
+    kind: stopKindEnum('kind').notNull().default('DELIVERY'),
+    /** kind=PICKUP 일 때 집하 요청 */
+    pickupId: uuid('pickup_id').references((): AnyPgColumn => inboundPickups.id),
     sequence: integer('sequence').notNull(),
     status: stopStatusEnum('status').notNull().default('PENDING'),
     /** 운영자가 고정한 stop. replan 시 이동하지 않음 */
@@ -764,6 +775,7 @@ export const routeStops = pgTable(
     uniqueIndex('route_stops_active_shipment_uq')
       .on(t.shipmentId)
       .where(sql`status IN ('PENDING','ARRIVED','INSTALLING')`),
+    check('route_stops_pickup_ref_ck', sql`${t.kind} = 'DELIVERY' OR ${t.pickupId} IS NOT NULL`),
   ],
 );
 
@@ -984,6 +996,42 @@ export const jobs = pgTable(
     createdAt: createdAt(),
   },
   (t) => [index('jobs_pending_idx').on(t.status, t.runAt)],
+);
+
+/**
+ * 귀로 집하 요청: 판매사 출고지(B 지역)의 상품을, 그 지역에 배송을 마친 차량이 돌아오는 길에 싣고 거점(A)으로 입고한다.
+ * 배송 차량이 빈 차로 복귀하지 않게 하는 것이 목적이다 (route_stops.kind = PICKUP).
+ */
+export const inboundPickups = pgTable(
+  'inbound_pickups',
+  {
+    id: id(),
+    shipmentId: uuid('shipment_id')
+      .notNull()
+      .references(() => shipments.id),
+    merchantId: uuid('merchant_id')
+      .notNull()
+      .references(() => merchants.id),
+    pickupDate: date('pickup_date', { mode: 'string' }).notNull(),
+    windowStart: text('window_start').notNull(),
+    windowEnd: text('window_end').notNull(),
+    roadAddress: text('road_address').notNull(),
+    detailEnc: text('detail_enc'),
+    district: text('district').notNull(),
+    zone: text('zone').notNull(),
+    lat: doublePrecision('lat').notNull(),
+    lng: doublePrecision('lng').notNull(),
+    status: pickupStatusEnum('status').notNull().default('REQUESTED'),
+    failNote: text('fail_note'),
+    requestedBy: uuid('requested_by'),
+    pickedUpAt: ts('picked_up_at'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('inbound_pickups_date_idx').on(t.pickupDate, t.status),
+    uniqueIndex('inbound_pickups_one_open_uq').on(t.shipmentId).where(sql`status IN ('REQUESTED','PICKED_UP')`),
+  ],
 );
 
 export type ShipmentStatus = (typeof shipmentStatusEnum.enumValues)[number];

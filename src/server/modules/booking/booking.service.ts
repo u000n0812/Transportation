@@ -15,6 +15,7 @@ import {
   merchantProducts,
   merchants,
   notifications,
+  orders,
   payments,
   products,
   proofsOfDelivery,
@@ -285,7 +286,10 @@ export async function listAvailableSlots(access: CustomerAccess, user: SessionUs
   const db = getDb();
   const { shipment: s } = await resolveCustomerAccess(db, access, user);
   const bookability = await computeBookability(db, s);
-  const base = { bookability, slots: [] as SlotView[], blockers: [] as string[] };
+  const bookingCfg = await getSetting('booking', db);
+  const [ord] = await db.select({ requestedDate: orders.requestedDate }).from(orders).where(eq(orders.id, s.orderId));
+  // 희망 수령일 판정용 정보: 판매사 주문 시 입력된 희망일을 기본값으로 제안
+  const base = { bookability, slots: [] as SlotView[], blockers: [] as string[], today: seoulDate(), horizonEnd: addDays(seoulDate(), bookingCfg.horizonDays), requestedDate: ord?.requestedDate ?? null };
   if (!bookability.bookable) return { ...base, blockers: [bookability.reason] };
   const addr = s.addressId ? (await db.select().from(addresses).where(eq(addresses.id, s.addressId)))[0] : undefined;
   if (!addr) return { ...base, blockers: ['배송 주소를 먼저 입력해 주세요.'] };

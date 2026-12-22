@@ -1,8 +1,9 @@
 import Link from 'next/link';
+import { addDays, seoulDate } from '@/server/lib/clock';
 import { requirePageUser } from '@/server/auth/page';
 import { getShipmentDetail } from '@/server/modules/shipments/shipment-query';
 import { ShipmentDetailView } from '@/components/shipments/ShipmentDetailView';
-import { EtaAndLinkActions } from '@/components/merchant/MerchantShipmentActions';
+import { EtaAndLinkActions, PickupRequestForm } from '@/components/merchant/MerchantShipmentActions';
 import { PageHeader } from '@/components/ui';
 
 export default async function MerchantShipmentPage({ params }: { params: Promise<{ id: string }> }) {
@@ -18,7 +19,12 @@ export default async function MerchantShipmentPage({ params }: { params: Promise
       <PageHeader title="배송 상세" />
       <ShipmentDetailView
         d={d}
-        actions={<EtaAndLinkActions shipmentId={id} canEditEta={preArrival} etaEndpoint={`/api/merchant/shipments/${id}/eta`} linkEndpoint={`/api/merchant/shipments/${id}/booking-link`} />}
+        actions={
+          <>
+            <EtaAndLinkActions shipmentId={id} canEditEta={preArrival} etaEndpoint={`/api/merchant/shipments/${id}/eta`} linkEndpoint={`/api/merchant/shipments/${id}/booking-link`} />
+            {preArrival && <PickupRequestForm shipmentId={id} minDate={addDays(seoulDate(), 1)} />}
+          </>
+        }
       />
     </>
   );

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, errorText } from '../client-api';
+import { evaluateDesiredDate } from '@/shared/desired-date';
 
 type Access = { token?: string; shipmentId?: string };
 type Site = {
@@ -90,7 +91,7 @@ function fetchContext(access: Access, viaLink: boolean) {
   return viaLink && access.token ? api<Ctx>(`/api/customer/booking/${encodeURIComponent(access.token)}`) : api<Ctx>(`/api/customer/context?${qs(access)}`);
 }
 function fetchSlots(access: Access) {
-  return api<{ slots: Slot[]; blockers: string[] }>(`/api/customer/slots?${qs(access)}`);
+  return api<{ slots: Slot[]; blockers: string[]; today: string; horizonEnd: string; requestedDate: string | null; bookability: { earliestDate: string | null } }>(`/api/customer/slots?${qs(access)}`);
 }
 
 function newIdemKey() {
@@ -398,6 +399,8 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
   const [slots, setSlots] = useState<Slot[] | null>(null);
   const [blockers, setBlockers] = useState<string[]>([]);
   const [date, setDate] = useState<string | null>(null);
+  const [range, setRange] = useState<{ today: string; horizonEnd: string; earliestDate: string | null } | null>(null);
+  const [desired, setDesired] = useState('');
   const [hold, setHold] = useState<{ holdId: string; expiresAt: string; slot: { id: string; date: string; windowStart: string; windowEnd: string } } | null>(null);
   const [quote, setQuote] = useState<Quote | null>(null);
   const [booking, setBooking] = useState<{ id: string; code: string; totalKrw: number; status: string } | null>(null);
@@ -411,7 +414,11 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
     if (!r.ok) return setErr(errorText(r));
     setSlots(r.data.slots);
     setBlockers(r.data.blockers);
-    const first = r.data.slots.find((s) => s.fits);
+    setRange({ today: r.data.today, horizonEnd: r.data.horizonEnd, earliestDate: r.data.bookability.earliestDate });
+    // 주문 시 받은 희망일이 있으면 기본값으로 제안하고, 가능하면 그 날짜를 먼저 보여준다
+    const req = r.data.requestedDate;
+    if (req) setDesired((v) => v || req);
+    const first = (req && r.data.slots.find((s) => s.fits && s.date === req)) || r.data.slots.find((s) => s.fits);
     setDate((d) => d ?? first?.date ?? null);
   }, []);
   const loadSlots = useCallback(async () => applySlots(await fetchSlots(access)), [access, applySlots]);
@@ -433,6 +440,10 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
     for (const s of slots ?? []) m.set(s.date, [...(m.get(s.date) ?? []), s]);
     return [...m.entries()];
   }, [slots]);
+  const desiredCheck = useMemo(
+    () => (desired && range && slots ? evaluateDesiredDate({ desired, today: range.today, earliestDate: range.earliestDate, horizonEnd: range.horizonEnd, dates: slots }) : null),
+    [desired, range, slots],
+  );
   const holdLeft = hold ? Math.max(0, Math.floor((new Date(hold.expiresAt).getTime() - now) / 1000)) : 0;
 
   async function pick(slot: Slot) {
@@ -602,6 +613,39 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
       ))}
       {slots === null && <p className="text-sm text-slate-500">불러오는 중…</p>}
       {slots && slots.length === 0 && blockers.length === 0 && <p className="text-sm text-slate-500">예약 가능한 시간대가 없습니다.</p>}
+      {slots && slots.length > 0 && (
+        <div className="space-y-1 rounded-lg bg-slate-50 p-2" data-testid="desired-date">
+          <label className="label" htmlFor="desired-date-input">
+            받고 싶은 날
+          </label>
+          <input
+            id="desired-date-input"
+            type="date"
+            className="input"
+            min={range?.earliestDate ?? undefined}
+            value={desired}
+            onChange={(e) => {
+              setDesired(e.target.value);
+              if (slots.some((s) => s.fits && s.date === e.target.value)) setDate(e.target.value);
+            }}
+          />
+          {desiredCheck && (
+            <div role="status" className={`text-sm ${desiredCheck.status === 'AVAILABLE' ? 'text-emerald-700' : 'text-amber-700'}`} data-testid="desired-date-result">
+              <p>{desiredCheck.message}</p>
+              {desiredCheck.alternatives.length > 0 && (
+                <p className="mt-1 flex flex-wrap items-center gap-1">
+                  가까운 가능일:
+                  {desiredCheck.alternatives.map((d) => (
+                    <button key={d} type="button" className="rounded border border-brand-600 px-2 py-0.5 text-xs text-brand-700" onClick={() => setDate(d)} data-testid={`alt-${d}`}>
+                      {fmtDate(d)}
+                    </button>
+                  ))}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex gap-2 overflow-x-auto pb-1" role="tablist" aria-label="날짜">
         {dates.map(([d, ss]) => {
           const any = ss.some((s) => s.fits);
