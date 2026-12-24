@@ -307,6 +307,9 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
           const arrival = st.plannedArrivalAt ?? now();
           setClock(() => new Date(arrival.getTime() + ((k % 3) - 1) * 7 * 60_000));
           if (date === pastDates[1] && k === 0) {
+            await arriveStop(admin, st.id);
+            // 약속 시간대 시작 후 최소 대기 시간을 채운 뒤 부재 처리
+            setClock(() => new Date(arrival.getTime() + 60 * 60_000));
             await failStop(admin, st.id, { reason: 'CUSTOMER_ABSENT', note: '연락 두절 (샘플)' });
             continue;
           }
@@ -314,7 +317,7 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
           const [srow] = await db.select().from(shipments).where(eq(shipments.id, st.shipmentId));
           if (srow?.siteConditions?.installationRequested) await startInstall(admin, st.id);
           setClock(() => new Date(arrival.getTime() + (st.serviceMinutes + 5) * 60_000));
-          await completeStop(admin, st.id, { receiverName: '본인', receiverConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: Boolean(srow?.siteConditions?.installationRequested), notes: null });
+          await completeStop(admin, st.id, { receiverName: '본인', receiverConfirmed: true, itemsConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: Boolean(srow?.siteConditions?.installationRequested), notes: null });
         }
       }
     }
@@ -353,7 +356,8 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
       const o = await order(mi, skus, i + 4, addDays(today, -1), 'HIGH');
       at(addDays(today, -1), '14:00');
       await receive(o.shipmentId);
-      setClock(null);
+      // 전날 18시 이후에는 내일 신청을 받지 않으므로 오늘 오전 기준으로 신청
+      at(today, '09:00');
       // 내일: 1건 결제 완료, 2건은 기사 확정 대기(기사 운행 일정 보드 데모) / 모레: 기사 확정 후 결제 대기
       await customerBooks(o.bookingToken, date, windows[(i + 1) % 4]!, SITE_EASY, i === 0 ? 'paid' : i % 2 === 0 ? 'request' : 'driver');
     }

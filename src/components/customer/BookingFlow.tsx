@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, errorText } from '../client-api';
+import { AfterCare, ClaimForm, ExtraChargePanel, TermsNote, type AfterCareCtx } from './AfterCare';
 import { evaluateDesiredDate } from '@/shared/desired-date';
 
 type Access = { token?: string; shipmentId?: string };
@@ -53,12 +54,11 @@ type Ctx = {
   };
   payment: null | { id: string; status: string; amountKrw: number };
   history: Array<{ status: string; at: string; reason: string | null }>;
-  delivery: null | { plannedArrivalAt: string | null; actualArrivalAt: string | null; status: string; routeStatus: string; driverName: string; stopsAhead: number | null };
+  delivery: null | { plannedArrivalAt: string | null; actualArrivalAt: string | null; status: string; routeStatus: string; driverName: string; stopsAhead: number | null; delayed: boolean };
   locationMode: 'off' | 'mock' | 'live';
-  pod: null | { deliveredAt: string; receiverName: string; photos: number };
-  claims: Array<{ id: string; code: string; type: string; status: string; createdAt: string }>;
+  pod: null | { deliveredAt: string; receiverName: string; photos: number; photoIds: string[] };
   cancellation: { stage: string; policy: { allowed: boolean; feeKrw: number }; note: string };
-};
+} & Omit<AfterCareCtx, 'shipment'>;
 type Slot = { id: string; date: string; windowStart: string; windowEnd: string; status: 'OPEN' | 'LOW' | 'FULL' | 'CLOSED'; remainingUnits: number; fits: boolean; surchargeKrw: number };
 type QuoteLine = { code: string; label: string; quantity: number; amountKrw: number; fieldVariable: boolean };
 type Quote = { quoteId?: string; groups: Array<{ group: string; label: string; amountKrw: number }>; lineItems: QuoteLine[]; discounts: QuoteLine[]; totalKrw: number; fieldVariableKrw: number; assumptions: string[]; containsSamplePrices: boolean };
@@ -83,6 +83,9 @@ const STATUS_KO: Record<string, string> = {
   DELIVERY_FAILED: '배송 실패',
   CLAIM_OPEN: '문제 접수',
   CLAIM_RESOLVED: '문제 처리 완료',
+  RETURN_REQUESTED: '반품 접수',
+  RETURNING: '반품 회수 중',
+  RETURNED: '반품 완료',
   CANCELLED: '취소',
 };
 const fmtTime = (iso: string | null) => (iso ? new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)) : '-');
@@ -193,6 +196,8 @@ export function BookingFlow({ access, initialOpen = false }: { access: Access; i
         <p className="mt-2 text-xs text-slate-500">필요 인원 {ctx.shipment.requiredWorkers}명{ctx.shipment.requiresInstallation ? ' · 설치 필요 상품 포함' : ''}</p>
       </section>
 
+      <ExtraChargePanel ctx={ctx} access={access} onChanged={load} />
+
       {activeBooking && !editing && (
         <BookingSummary
           ctx={ctx}
@@ -253,6 +258,8 @@ export function BookingFlow({ access, initialOpen = false }: { access: Access; i
           )}
         </>
       )}
+
+      <AfterCare ctx={ctx} access={access} onChanged={load} areaHint={Boolean(ctx.address && !ctx.address.serviceable)} />
     </div>
   );
 }
@@ -300,7 +307,7 @@ function AddressStep({ ctx, access, onDone }: { ctx: Ctx; access: Access; onDone
         const r = await api<{ serviceable: boolean; district: string | null }>('/api/customer/address', { body: { access, address: { ...f, postalCode: f.postalCode || null } } });
         setBusy(false);
         if (!r.ok) return setErr(errorText(r));
-        if (!r.data.serviceable) return setErr(`현재 서비스 지역이 아닙니다 (${r.data.district ?? '구 확인 불가'}). 시범 운영: 해운대·수영·남·부산진·동래·연제·사하·북구`);
+        if (!r.data.serviceable) return setErr(`현재 서비스 지역이 아닙니다 (${r.data.district ?? '구 확인 불가'}). 시범 운영: 해운대·수영·남·부산진·동래·연제·사하·북구. 아래 문의하기에서 서비스 지역을 요청하실 수 있습니다.`);
         onDone();
       }}
     >
@@ -557,14 +564,14 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
             {quote.lineItems.map((l) => (
               <li key={l.code} className="flex justify-between">
                 <span>
-                  {l.label} × {l.quantity} {l.fieldVariable && <b className="text-amber-700">(현장 변동 가능)</b>}
+                  {l.label} × {l.quantity} {l.fieldVariable && <b className="text-amber-700">(예상 수량)</b>}
                 </span>
                 <span>{krw(l.amountKrw)}</span>
               </li>
             ))}
           </ul>
         </details>
-        {quote.fieldVariableKrw > 0 && <p className="rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-800">현장 상황에 따라 변경될 수 있는 금액: {krw(quote.fieldVariableKrw)}</p>}
+        {quote.fieldVariableKrw > 0 && <p className="rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-800">입력하신 현장 조건으로 계산한 작업비 {krw(quote.fieldVariableKrw)}이 포함되어 있습니다. 현장에서 더 필요해도 화면에서 승인하지 않은 금액은 청구되지 않습니다.</p>}
         <ul className="list-inside list-disc text-xs text-slate-500">
           {quote.assumptions.map((a) => (
             <li key={a}>{a}</li>
@@ -575,9 +582,7 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
             지금은 결제하지 않습니다. 기사가 이 날짜의 운행을 확정하면(차량·인원·거점 재고 확정) 알림을 보내드리고, 그때부터 24시간 안에 결제하시면 날짜가 바뀌지 않고 확정됩니다.
           </p>
         )}
-        <p className="text-xs text-slate-500">
-          변경/취소: {ctx.cancellation.note}. 배송 출발 이후에는 취소할 수 없습니다.
-        </p>
+        <TermsNote terms={ctx.terms} />
         {err && (
           <p role="alert" className="text-sm text-rose-600">
             {err}
@@ -830,7 +835,7 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
         {b.driverConfirmedAt && <p className="rounded-md bg-emerald-50 px-2 py-1 text-xs text-emerald-800" data-testid="date-locked">차량·기사·재고가 확정된 일정입니다. 회사 사정으로 날짜를 바꾸지 않으며, 기사에게 사정이 생기면 다른 기사가 같은 날짜·시간에 배송합니다.</p>}
         {b.provisional && <p className="text-xs text-blue-700">입고 전 예약입니다. 입고가 지연되면 일정 조정을 안내드립니다.</p>}
         {b.needsReschedule && <p className="rounded-md bg-rose-50 px-2 py-1 text-xs text-rose-700">입고 일정 변경으로 배송일 조정이 필요합니다. 일정 변경을 진행해 주세요.</p>}
-        <p className="text-xs text-slate-500">취소/변경 정책: {ctx.cancellation.note}</p>
+        <TermsNote terms={ctx.terms} />
         {err && (
           <p role="alert" className="text-sm text-rose-600">
             {err}
@@ -870,6 +875,9 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
         ) : (
           <p className="mt-1 text-sm text-slate-500">배송 전날까지 기사가 배정되면 예상 도착 시간을 안내드립니다.</p>
         )}
+        {ctx.delivery?.delayed && ctx.delivery.status === 'PENDING' && (
+          <p className="mt-1 rounded-md bg-rose-50 px-2 py-1 text-sm text-rose-700">약속 시간대가 지났습니다. 운영팀이 확인 중이며, 지연 보상 기준에 해당하면 자동으로 환불됩니다.</p>
+        )}
         {ctx.delivery?.stopsAhead != null && (
           <p className="mt-1 text-sm" data-testid="stops-ahead">
             {ctx.delivery.stopsAhead === 0 ? (
@@ -896,7 +904,12 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
         </ol>
         {ctx.pod && (
           <p className="mt-2 text-sm text-emerald-700">
-            {new Date(ctx.pod.deliveredAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} 배송 완료 · 사진 {ctx.pod.photos}장
+            {new Date(ctx.pod.deliveredAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} 배송 완료 · 받은 분 {ctx.pod.receiverName} · 사진 {ctx.pod.photos}장
+            {ctx.pod.photoIds.map((id, i) => (
+              <a key={id} className="ml-1 underline" target="_blank" rel="noreferrer" href={`/api/files/${id}${access.token ? `?token=${encodeURIComponent(access.token)}` : ''}`}>
+                보기{i + 1}
+              </a>
+            ))}
           </p>
         )}
       </section>
@@ -907,8 +920,6 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
 }
 
 function ClaimAndFeedback({ ctx, access, onChanged }: { ctx: Ctx; access: Access; onChanged: () => void }) {
-  const [type, setType] = useState('DAMAGE');
-  const [desc, setDesc] = useState('');
   const [score, setScore] = useState(10);
   const [msg, setMsg] = useState<string | null>(null);
   return (
@@ -927,42 +938,7 @@ function ClaimAndFeedback({ ctx, access, onChanged }: { ctx: Ctx; access: Access
           평가 저장
         </button>
       </div>
-      <form
-        className="space-y-2"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const r = await api('/api/claims', { body: { access, shipmentId: ctx.shipment.id, claimType: type, description: desc, damageStage: 'UNKNOWN', photoFileIds: [], mockPhoto: false } });
-          setMsg(r.ok ? '문제가 접수되었습니다. 운영팀이 확인 후 연락드립니다.' : errorText(r));
-          if (r.ok) {
-            setDesc('');
-            onChanged();
-          }
-        }}
-      >
-        <label className="label" htmlFor="ctype">
-          문제 신고
-        </label>
-        <select id="ctype" className="input" value={type} onChange={(e) => setType(e.target.value)}>
-          <option value="DAMAGE">파손</option>
-          <option value="WRONG_ITEM">오배송</option>
-          <option value="NOT_INSTALLED">미설치</option>
-          <option value="BAD_INSTALLATION">설치 불량</option>
-          <option value="PROPERTY_DAMAGE">주택/시설 파손</option>
-          <option value="MISSING_ITEM">누락</option>
-          <option value="OTHER">기타</option>
-        </select>
-        <textarea className="input" rows={2} required minLength={2} value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="내용을 입력해 주세요" aria-label="문제 내용" />
-        <button className="btn-secondary w-full">문제 접수</button>
-      </form>
-      {ctx.claims.length > 0 && (
-        <ul className="text-xs text-slate-600">
-          {ctx.claims.map((c) => (
-            <li key={c.id}>
-              {c.code} · {c.type} · {c.status}
-            </li>
-          ))}
-        </ul>
-      )}
+      <ClaimForm ctx={ctx} access={access} onChanged={onChanged} />
       {msg && (
         <p role="status" className="text-sm text-slate-700">
           {msg}

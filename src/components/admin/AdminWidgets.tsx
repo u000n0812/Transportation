@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
-import { api, errorText } from '../client-api';
+import { api, errorText, uploadPhoto } from '../client-api';
 
 /** 숫자 1개 인라인 수정 (가격 규칙 금액, 슬롯 capacity 등) */
 export function InlineNumber({ endpoint, field, value, method = 'PATCH', extra, label, min = 0 }: { endpoint: string; field: string; value: number; method?: string; extra?: Record<string, unknown>; label: string; min?: number }) {
@@ -66,29 +66,65 @@ export function JsonSettingEditor({ settingKey, value, description }: { settingK
   );
 }
 
-/** 클레임 상태 변경 */
-export function ClaimStatusForm({ claimId, status }: { claimId: string; status: string }) {
+const CLAIM_STATUS: Array<[string, string]> = [
+  ['OPEN', '접수'],
+  ['INVESTIGATING', '확인 중'],
+  ['MERCHANT_REVIEW', '판매처 확인'],
+  ['CARRIER_REVIEW', '배송사 확인'],
+  ['RESOLVED', '처리 완료'],
+  ['REJECTED', '반려'],
+];
+
+/** 클레임 처리: 종결하려면 책임 주체·조치·고객에게 보일 결과가 필요하다 */
+export function ClaimStatusForm({ claimId, status, responsibility, remedy }: { claimId: string; status: string; responsibility: string | null; remedy: string | null }) {
   const router = useRouter();
   const [s, setS] = useState(status);
+  const [resp, setResp] = useState(responsibility ?? '');
+  const [rem, setRem] = useState(remedy ?? '');
+  const [comp, setComp] = useState('');
   const [note, setNote] = useState('');
   const [err, setErr] = useState<string | null>(null);
   return (
     <div className="flex flex-wrap items-center gap-1">
-      <select aria-label="클레임 상태" className="input w-40 py-1" value={s} onChange={(e) => setS(e.target.value)}>
-        {['OPEN', 'INVESTIGATING', 'MERCHANT_REVIEW', 'CARRIER_REVIEW', 'RESOLVED', 'REJECTED'].map((x) => (
-          <option key={x}>{x}</option>
+      <select aria-label="클레임 상태" className="input w-32 py-1" value={s} onChange={(e) => setS(e.target.value)}>
+        {CLAIM_STATUS.map(([k, v]) => (
+          <option key={k} value={k}>
+            {v}
+          </option>
         ))}
       </select>
-      <input aria-label="처리 메모" className="input w-40 py-1" value={note} onChange={(e) => setNote(e.target.value)} placeholder="처리 메모" />
+      <select aria-label="책임 주체" className="input w-32 py-1" value={resp} onChange={(e) => setResp(e.target.value)}>
+        <option value="">책임 주체</option>
+        <option value="MERCHANT">판매처</option>
+        <option value="CARRIER">배송사</option>
+        <option value="CUSTOMER">고객</option>
+        <option value="UNKNOWN">확인 불가</option>
+      </select>
+      <select aria-label="조치" className="input w-32 py-1" value={rem} onChange={(e) => setRem(e.target.value)}>
+        <option value="">조치</option>
+        <option value="DELIVERY_FEE_REFUND">배송비 환불</option>
+        <option value="COMPENSATION">손해 보상</option>
+        <option value="REPAIR">수리</option>
+        <option value="EXCHANGE">교환</option>
+        <option value="RETURN">반품</option>
+        <option value="NONE">조치 없음</option>
+      </select>
+      {rem === 'COMPENSATION' && <input aria-label="보상액" className="input w-32 py-1" type="number" min={0} value={comp} onChange={(e) => setComp(e.target.value)} placeholder="보상액(기록)" />}
+      <input aria-label="처리 결과" className="input w-56 py-1" value={note} onChange={(e) => setNote(e.target.value)} placeholder="처리 결과 (고객에게 보임)" />
       <button
         className="btn-secondary btn-sm"
         onClick={async () => {
-          const r = await api(`/api/admin/claims/${claimId}`, { method: 'PATCH', body: { status: s, resolutionNote: note || null } });
+          setErr(null);
+          const r = await api(`/api/admin/claims/${claimId}`, {
+            method: 'PATCH',
+            body: { status: s, resolutionNote: note || null, ...(resp ? { responsibility: resp } : {}), ...(rem ? { remedy: rem } : {}), ...(comp ? { compensationKrw: Number(comp) } : {}) },
+          });
           if (!r.ok) return setErr(errorText(r));
+          setNote('');
           router.refresh();
         }}
       >
-        변경
+        저장
       </button>
       {err && <span className="text-xs text-rose-600">{err}</span>}
     </div>
@@ -101,6 +137,7 @@ export function AdminShipmentActions({ shipmentId, status, nextStatuses, hasActi
   const [to, setTo] = useState(nextStatuses[0] ?? '');
   const [reason, setReason] = useState('');
   const [notes, setNotes] = useState('');
+  const [photoIds, setPhotoIds] = useState<string[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const endpoint = `/api/admin/shipments/${shipmentId}`;
   const call = async (body: unknown) => {
@@ -120,16 +157,38 @@ export function AdminShipmentActions({ shipmentId, status, nextStatuses, hasActi
         {status === 'INSPECTION_PENDING' && (
           <>
             <input aria-label="검수 메모" className="input w-48 py-1" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="검수 메모" />
-            <button className="btn-primary btn-sm" onClick={() => call({ action: 'inspect', result: 'OK', notes: notes || null, mockPhoto: true, photoFileIds: [] })} data-testid="admin-inspect-ok">
-              검수 정상 (보관)
-            </button>
-            <button className="btn-danger btn-sm" onClick={() => call({ action: 'inspect', result: 'DAMAGED', notes: notes || '입고 파손', mockPhoto: true, photoFileIds: [] })}>
-              검수 파손
-            </button>
+            <input
+              aria-label="검수 사진"
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="text-xs"
+              onChange={async (e) => {
+                const f = e.target.files?.[0];
+                if (!f) return;
+                const r = await uploadPhoto(f, 'INBOUND_INSPECTION', shipmentId);
+                if (r.ok) setPhotoIds((v) => [...v, r.data.id]);
+                else setMsg(errorText(r));
+              }}
+            />
+            {(
+              [
+                ['OK', '검수 정상: 파손 없음, 모델·수량 일치', 'btn-primary btn-sm', 'admin-inspect-ok'],
+                ['DAMAGED', '파손', 'btn-danger btn-sm', 'admin-inspect-damaged'],
+                ['MISMATCH', '다른 상품·수량', 'btn-danger btn-sm', 'admin-inspect-mismatch'],
+              ] as const
+            ).map(([result, label, cls, tid]) => (
+              <button key={result} className={cls} data-testid={tid} onClick={() => call({ action: 'inspect', result, notes: notes || null, mockPhoto: photoIds.length === 0, photoFileIds: photoIds })}>
+                {label}
+              </button>
+            ))}
+            <span className="text-xs text-slate-500">{photoIds.length ? `사진 ${photoIds.length}장` : '사진이 없으면 개발용 모의 사진을 씁니다. 운영 환경에서는 실제 사진이 필수입니다.'}</span>
           </>
         )}
         {hasActiveBooking && (
-          <button className="btn-danger btn-sm" onClick={() => window.confirm('예약을 취소할까요? (취소 정책에 따라 환불)') && call({ action: 'cancel_booking', reason: '운영자 취소' })}>
+          <button className="btn-danger btn-sm" onClick={() => {
+            const why = window.prompt('회사 사정 취소는 고객에게 전액 환불됩니다. 고객에게 보일 사유를 입력하세요.');
+            if (why?.trim()) void call({ action: 'cancel_booking', reason: why.trim() });
+          }}>
             예약 취소
           </button>
         )}

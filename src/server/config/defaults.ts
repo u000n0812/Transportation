@@ -83,6 +83,46 @@ export const DEFAULT_SETTINGS = {
     } as Record<string, { allowed: boolean; feeKrw: number }>,
     customerRescheduleAllowedUntil: 'AFTER_BOOKING',
   },
+  /**
+   * 반품 조건 (금액은 가정값). 기간은 전자상거래법 17조의 일반 기준(수령 후 7일 / 하자 3개월)을 참고했으며 실제 적용은 전문가 검토 필요.
+   * 하자·오배송·파손이면 고객 부담 0원.
+   */
+  return_policy: {
+    changeOfMindDays: 7,
+    defectDays: 90,
+    /** 단순 변심 반품비 정액. 화면에 표시한 이 금액을 넘겨 청구하지 않는다 */
+    changeOfMindFeeKrw: 50000,
+  },
+  /** 배송 보장·보상 조건 (모두 가정값) */
+  service_guarantee: {
+    /** 고객 사유(부재·수령 거부 등) 실패 시 공제액. 정책 미확정이라 0 */
+    customerFaultFeeKrw: 0,
+    /** 약속 시간대 종료 후 이 시간을 넘겨 도착하면 배송비 일부 자동 환불 */
+    lateGraceMinutes: 30,
+    lateCompensationRate: 0.1,
+    /** 고객 부재 처리 전 최소 대기 시간 */
+    absentWaitMinutes: 10,
+    /** 기사가 도착했으나 배송하지 못한 경우: 확정 보상액 대비 지급 비율 */
+    wastedTripPayRate: 0.5,
+    /** 배송일 0시 기준 N시간 전 이후에 취소되면 기사에게 확정 보상액의 일부 지급 */
+    lateCancelHours: 6,
+    lateCancelPayRate: 0.3,
+    /** 귀로 집하 1건 보상 / 집하 헛걸음 보상 */
+    pickupPayKrw: 20000,
+    pickupWastedPayKrw: 10000,
+    /** 기사 미확정 요청: 배송일 N일 전부터 운영 예외로 올리고, 전날 이 시각까지 없으면 고객에게 알리고 신청을 정리 */
+    noDriverAlertDays: 2,
+    noDriverDecisionTime: '18:00',
+    /** 앞선 배송이 밀려 도착 예정이 이만큼 이상 바뀌면 고객에게 다시 안내 */
+    etaRenotifyMinutes: 20,
+  },
+  /** 문의·클레임 처리 기한 (가정값) */
+  support_sla: {
+    ticketHours: 24,
+    /** 오늘 배송 건 문의, 기사 현장 문의 */
+    urgentMinutes: 30,
+    claimHours: 72,
+  },
   /** 단위경제성 변수 — 모두 SAMPLE. 실제 계약/실측값으로 교체 필요 */
   unit_economics: {
     driverLaborKrwPerHour: 25000,
@@ -127,6 +167,22 @@ export type SettingsShape = {
     stages: Record<string, { allowed: boolean; feeKrw: number }>;
     customerRescheduleAllowedUntil: string;
   };
+  return_policy: { changeOfMindDays: number; defectDays: number; changeOfMindFeeKrw: number };
+  service_guarantee: {
+    customerFaultFeeKrw: number;
+    lateGraceMinutes: number;
+    lateCompensationRate: number;
+    absentWaitMinutes: number;
+    wastedTripPayRate: number;
+    lateCancelHours: number;
+    lateCancelPayRate: number;
+    pickupPayKrw: number;
+    pickupWastedPayKrw: number;
+    noDriverAlertDays: number;
+    noDriverDecisionTime: string;
+    etaRenotifyMinutes: number;
+  };
+  support_sla: { ticketHours: number; urgentMinutes: number; claimHours: number };
   unit_economics: {
     driverLaborKrwPerHour: number;
     helperLaborKrwPerHour: number;
@@ -155,6 +211,9 @@ export const SETTING_DESCRIPTIONS: Record<SettingKey, string> = {
   capacity_unit_guide: 'delivery_capacity_unit 가이드 가중치 (가정값)',
   routing: '경로 계산 가정값 (속도, 보정계수, 작업시간)',
   cancellation_policy: '단계별 취소 정책 (정책 미확정)',
+  return_policy: '반품 기간과 단순 변심 반품비 (금액은 가정값, 법률 검토 필요)',
+  service_guarantee: '배송 실패 환불, 지연 보상, 기사 헛걸음·집하 보상 (가정값)',
+  support_sla: '문의·클레임 답변 기한 (가정값)',
   unit_economics: '단위경제성 계산 변수 (SAMPLE)',
   feature_flags: '기능 플래그',
 };

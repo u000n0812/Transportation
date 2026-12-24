@@ -1,10 +1,12 @@
+import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { apiRoute } from '@/server/http/api';
 import { getDb } from '@/server/db/client';
+import { canSetManually } from '@/server/modules/shipments/state-machine';
 import { transitionShipment } from '@/server/modules/shipments/transition.service';
 import { inspectShipment, InspectSchema, markArrived, previewEtaImpact, updateInboundEta } from '@/server/modules/inbound/inbound.service';
 import { advanceAfterStored, cancelBooking, getActiveBooking } from '@/server/modules/booking/booking.service';
-import { shipmentStatusEnum } from '@/server/db/schema';
+import { inventoryUnits, returnRequests, shipments, shipmentStatusEnum } from '@/server/db/schema';
 import { reissueBookingLink } from '@/server/modules/merchants/merchant.service';
 import { AppError } from '@/server/lib/errors';
 
@@ -39,7 +41,15 @@ export const POST = apiRoute<z.infer<typeof Body>, undefined, { id: string }>({ 
     }
     case 'transition':
       return getDb().transaction(async (tx) => {
+        const [cur] = await tx.select({ status: shipments.status }).from(shipments).where(eq(shipments.id, params.id)).for('update');
+        if (cur && !canSetManually(cur.status, body.to)) throw new AppError('CONFLICT', '이 상태는 손으로 바꿀 수 없습니다. 배송·예약·클레임 화면의 전용 기능을 이용해 주세요.');
+        if (body.to === 'RETURNED') {
+          const [open] = await tx.select({ code: returnRequests.code }).from(returnRequests).where(and(eq(returnRequests.shipmentId, params.id), eq(returnRequests.status, 'REQUESTED')));
+          if (open) throw new AppError('CONFLICT', `고객 반품 요청(${open.code})이 있습니다. Claims 화면에서 "회수 완료"로 처리해야 환불까지 진행됩니다.`);
+        }
         const s = await transitionShipment(tx, params.id, body.to, actor, { reason: body.reason });
+        // 교환·수리·재입고를 확인하고 다시 내보내는 단계이므로 재고도 정상으로 되돌린다
+        if (s.status === 'STORED' || s.status === 'BOOKING_AVAILABLE') await tx.update(inventoryUnits).set({ status: 'IN_STOCK' }).where(eq(inventoryUnits.shipmentId, s.id));
         // 보관(STORED)으로 수동 전환 시 예약 가능/예약 연결까지 자동 진행
         if (s.status === 'STORED') await advanceAfterStored(tx, s.id);
         return { status: s.status };

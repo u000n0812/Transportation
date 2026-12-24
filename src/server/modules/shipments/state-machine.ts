@@ -49,7 +49,7 @@ export const TRANSITION_RULES: Rule[] = [
   { from: ['ARRIVED'], to: 'INSTALLING', roles: FIELD },
   { from: ['ARRIVED', 'INSTALLING'], to: 'DELIVERED', roles: FIELD },
   { from: ['DELIVERY_FAILED'], to: 'BOOKING_AVAILABLE', roles: OPS, note: '거점 재입고 후 재배송 예약' },
-  { from: ['DELIVERY_FAILED', 'DELIVERED', 'INSPECTED_DAMAGED', 'STORED', 'BOOKING_AVAILABLE', 'BOOKED', 'CLAIM_RESOLVED'], to: 'RETURN_REQUESTED', roles: ['ROLE_ADMIN', 'ROLE_MERCHANT'] },
+  { from: ['DELIVERY_FAILED', 'DELIVERED', 'INSPECTED_DAMAGED', 'STORED', 'BOOKING_AVAILABLE', 'BOOKED', 'CLAIM_RESOLVED', 'CLAIM_OPEN'], to: 'RETURN_REQUESTED', roles: ['ROLE_ADMIN', 'ROLE_MERCHANT', ...CUSTOMER], note: '고객 요청의 상태·기간·부담액 검사는 return.service' },
   { from: ['RETURN_REQUESTED'], to: 'RETURNING', roles: OPS },
   { from: ['RETURNING'], to: 'RETURNED', roles: OPS },
   { from: ['CREATED', 'INBOUND_PENDING', 'INBOUND_CONFIRMED'], to: 'CANCELLED', roles: ['ROLE_MERCHANT', 'ROLE_ADMIN'] },
@@ -78,7 +78,7 @@ export const STATUS_LABELS: Record<ShipmentStatus, string> = {
   ARRIVED_AT_HUB: '거점 도착',
   INSPECTION_PENDING: '검수 대기',
   INSPECTED_OK: '검수 정상',
-  INSPECTED_DAMAGED: '검수 파손',
+  INSPECTED_DAMAGED: '검수 이상',
   STORED: '보관 중',
   BOOKING_AVAILABLE: '예약 가능',
   BOOKED: '예약 완료',
@@ -104,3 +104,20 @@ export function cancellationStage(status: ShipmentStatus, hasActiveBooking: bool
   if (hasActiveBooking) return 'AFTER_BOOKING';
   return 'BEFORE_BOOKING';
 }
+
+/**
+ * 운영자가 화면에서 손으로 바꿀 수 있는 상태. 예약·배차·배송·클레임 상태는 전용 기능으로만 바꾼다.
+ * 손으로 바꾸면 증빙 사진 확인, 환불, 기사 보상, 용량 반환을 건너뛰기 때문이다.
+ */
+const MANUAL: Partial<Record<ShipmentStatus, ShipmentStatus[]>> = {
+  CREATED: ['INBOUND_PENDING', 'CANCELLED'],
+  INBOUND_PENDING: ['INBOUND_CONFIRMED', 'CANCELLED'],
+  INBOUND_CONFIRMED: ['INBOUND_PENDING', 'CANCELLED'],
+  INSPECTED_OK: ['STORED'],
+  INSPECTED_DAMAGED: ['STORED', 'RETURN_REQUESTED'],
+  STORED: ['BOOKING_AVAILABLE', 'RETURN_REQUESTED'],
+  DELIVERY_FAILED: ['BOOKING_AVAILABLE', 'RETURN_REQUESTED'],
+  RETURN_REQUESTED: ['RETURNING'],
+  RETURNING: ['RETURNED'],
+};
+export const canSetManually = (from: ShipmentStatus, to: ShipmentStatus): boolean => MANUAL[from]?.includes(to) ?? false;

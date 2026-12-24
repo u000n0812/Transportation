@@ -1,8 +1,9 @@
 import { and, asc, between, eq } from 'drizzle-orm';
 import { getDb } from '../../db/client';
 import { deliverySlots, deliveryTeams, driverShifts, drivers, vehicles } from '../../db/schema';
-import { addDays, hhmmToMinutes, seoulDate } from '../../lib/clock';
+import { addDays, hhmmToMinutes, maxDate, seoulDate } from '../../lib/clock';
 import { computeSlotStatus } from '../capacity/slot-status';
+import { noDriverCutoffDate } from '../guarantee/guarantee';
 import { getSetting } from '../settings/settings.service';
 
 export type PublicWindow = { windowStart: string; windowEnd: string; status: 'OPEN' | 'LOW' | 'FULL' };
@@ -20,7 +21,8 @@ export async function getPublicAvailability(district: string | null) {
   const booking = await getSetting('booking', db);
   const districts = Object.keys(area.districts);
   const today = seoulDate();
-  const from = addDays(today, booking.minLeadDays);
+  // 전날 기사 확정 마감이 지난 날짜는 공개하지 않는다
+  const from = maxDate(addDays(today, booking.minLeadDays), addDays(noDriverCutoffDate(await getSetting('service_guarantee', db)), 1));
   const to = addDays(today, booking.horizonDays);
   const base = { districts, from, to, bufferDays: booking.buffers.inspected };
   if (!district || !area.districts[district]) return { ...base, district: null, zoneName: null, days: [] as PublicDay[] };

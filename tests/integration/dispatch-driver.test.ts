@@ -11,6 +11,7 @@ import { assignShipmentToTeam, planRoutes, setStopLocked } from '@/server/module
 import { arriveStop, completeStop, failStop, getDriverRoutes, startRoute } from '@/server/modules/driver/driver.service';
 import { getBookingContext, listAvailableSlots } from '@/server/modules/booking/booking.service';
 import { AppError } from '@/server/lib/errors';
+import { setClock } from '@/server/lib/clock';
 import { confirmTrip } from '@/server/modules/trips/trip.service';
 import { driverConfirm, loginAs, makeBookableShipment, uniq, type Session } from './helpers';
 
@@ -117,8 +118,8 @@ describe('배차 → 기사 배송 완료/실패', () => {
 
     await arriveStop(actorFor(stopOk), stopOk.st.id);
     // 사진 없이 완료 불가
-    await expect(completeStop(actorFor(stopOk), stopOk.st.id, { receiverName: '수령인', receiverConfirmed: true, photoFileIds: [], mockPhoto: false, installationCompleted: false })).rejects.toBeInstanceOf(AppError);
-    await completeStop(actorFor(stopOk), stopOk.st.id, { receiverName: '수령인', receiverConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
+    await expect(completeStop(actorFor(stopOk), stopOk.st.id, { receiverName: '수령인', receiverConfirmed: true, itemsConfirmed: true, photoFileIds: [], mockPhoto: false, installationCompleted: false })).rejects.toBeInstanceOf(AppError);
+    await completeStop(actorFor(stopOk), stopOk.st.id, { receiverName: '수령인', receiverConfirmed: true, itemsConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
 
     const [sOk] = await getDb().select().from(shipments).where(eq(shipments.id, ok.shipmentId));
     expect(sOk!.status).toBe('DELIVERED');
@@ -129,7 +130,17 @@ describe('배차 → 기사 배송 완료/실패', () => {
     const hist = (await getDb().select().from(shipmentStatusHistory).where(eq(shipmentStatusHistory.shipmentId, ok.shipmentId))).map((h) => h.newStatus);
     expect(hist).toEqual(expect.arrayContaining(['ALLOCATED', 'LOADING', 'OUT_FOR_DELIVERY', 'ARRIVED', 'DELIVERED']));
 
-    await failStop(actorFor(stopNg), stopNg.st.id, { reason: 'CUSTOMER_ABSENT', note: '부재' });
+    // 가지 않고, 또는 기다리지 않고 부재 처리할 수 없다
+    await expect(failStop(actorFor(stopNg), stopNg.st.id, { reason: 'CUSTOMER_ABSENT', note: '부재' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await arriveStop(actorFor(stopNg), stopNg.st.id);
+    await expect(failStop(actorFor(stopNg), stopNg.st.id, { reason: 'CUSTOMER_ABSENT', note: '부재' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    const t0 = Date.now();
+    setClock(() => new Date(t0 + 11 * 60_000));
+    try {
+      await failStop(actorFor(stopNg), stopNg.st.id, { reason: 'CUSTOMER_ABSENT', note: '부재' });
+    } finally {
+      setClock(null);
+    }
     const [sNg] = await getDb().select().from(shipments).where(eq(shipments.id, ng.shipmentId));
     expect(sNg!.status).toBe('DELIVERY_FAILED');
     const ex = await getDb().select().from(shipmentExceptions).where(eq(shipmentExceptions.shipmentId, ng.shipmentId));
@@ -194,7 +205,7 @@ describe('귀로 집하 (빈 차 복귀 방지)', () => {
     const [mid] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));
     expect(mid!.status).toBe(before!.status);
     await arriveStop(admin.actor, stop.id);
-    await completeStop(admin.actor, stop.id, { receiverName: '출고담당', receiverConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
+    await completeStop(admin.actor, stop.id, { receiverName: '출고담당', receiverConfirmed: true, itemsConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
     const [p] = await getDb().select().from(inboundPickups).where(eq(inboundPickups.id, req.id));
     expect(p!.status).toBe('PICKED_UP');
     const [after] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));

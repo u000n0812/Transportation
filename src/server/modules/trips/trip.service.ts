@@ -6,6 +6,7 @@ import { AppError, forbidden, notFound } from '../../lib/errors';
 import { formatSeoul, minutesToHhmm, now, seoulDate, seoulDateTime } from '../../lib/clock';
 import { audit, SYSTEM_ACTOR, type Actor } from '../audit/audit.service';
 import { getSetting } from '../settings/settings.service';
+import { noDriverCutoffDate } from '../guarantee/guarantee';
 import { notify } from '../notifications/notification.service';
 import { baselineEmptyKm, buildDelivery, buildFromStop, buildMatrix, buildPickup, loadTeams, recomputeRouteTimings, type Job, type TeamMeta } from '../dispatch/dispatch.service';
 import { HeuristicRoutingEngine, staticViolations } from '../routing/routing-engine';
@@ -382,18 +383,18 @@ export async function confirmRequestByOps(actor: Actor, bookingId: string) {
 
 /**
  * 결제 기한 경과 → 신청 취소, 용량 반환, 기사 운행에서 제거.
- * 배송일 당일까지 기사 확정이 없는 신청도 함께 정리한다 (고객에게 다시 날짜 선택 안내).
+ * 배송 전날 정해진 시각까지 기사 확정이 없는 신청도 함께 정리한다. 당일이 되어서야 취소를 알리지 않기 위해 전날 확정한다.
  */
 export async function expireUnpaidBookingsJob(): Promise<number> {
   const db = getDb();
-  const today = seoulDate();
+  const cutoff = noDriverCutoffDate(await getSetting('service_guarantee', db));
   const due = await db
     .select({ id: bookings.id })
     .from(bookings)
     .where(
       and(
         eq(bookings.status, 'PENDING_PAYMENT'),
-        or(and(isNotNull(bookings.driverConfirmedAt), lt(bookings.paymentDueAt, now())), and(isNull(bookings.driverConfirmedAt), lte(bookings.deliveryDate, today))),
+        or(and(isNotNull(bookings.driverConfirmedAt), lt(bookings.paymentDueAt, now())), and(isNull(bookings.driverConfirmedAt), lte(bookings.deliveryDate, cutoff))),
       ),
     );
   let n = 0;
@@ -402,7 +403,7 @@ export async function expireUnpaidBookingsJob(): Promise<number> {
       const [b] = await tx.select().from(bookings).where(eq(bookings.id, id)).for('update');
       if (!b || b.status !== 'PENDING_PAYMENT') return;
       const paymentExpired = Boolean(b.driverConfirmedAt && b.paymentDueAt && b.paymentDueAt < now());
-      const noDriver = !b.driverConfirmedAt && b.deliveryDate <= today;
+      const noDriver = !b.driverConfirmedAt && b.deliveryDate <= cutoff;
       if (!paymentExpired && !noDriver) return;
       await releaseBookingCapacity(tx, b);
       await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: paymentExpired ? 'PAYMENT_EXPIRED' : 'NO_DRIVER', updatedAt: now() }).where(eq(bookings.id, b.id));
@@ -410,7 +411,7 @@ export async function expireUnpaidBookingsJob(): Promise<number> {
       if (removed[0]) await recomputeRouteTimings(tx, removed[0].routeId);
       await tx.update(driverReplacements).set({ status: 'CANCELLED', resolvedAt: now() }).where(and(eq(driverReplacements.bookingId, b.id), inArray(driverReplacements.status, ['OPEN', 'ESCALATED'])));
       if (paymentExpired) await notify(tx, 'PAYMENT_EXPIRED', { shipmentId: b.shipmentId, bookingId: b.id });
-      else await notify(tx, 'BOOKING_CHANGED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { message: '희망하신 날짜에 확정된 기사가 없어 신청이 취소되었습니다. 다른 날짜를 선택해 주세요.' } });
+      else await notify(tx, 'BOOKING_CHANGED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { message: '희망하신 날짜에 확정된 기사가 없어 신청을 정리했습니다. 결제된 금액은 없습니다. 예약 링크에서 다른 날짜를 선택해 주세요.' } });
       await audit(tx, SYSTEM_ACTOR, paymentExpired ? 'booking.payment_expired' : 'booking.no_driver', 'booking', b.id);
       n++;
     });

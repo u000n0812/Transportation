@@ -25,7 +25,7 @@ const TONES = {
 export type Tone = keyof typeof TONES;
 
 export function Badge({ children, tone = 'gray' }: { children: React.ReactNode; tone?: Tone }) {
-  return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${TONES[tone]}`}>{children}</span>;
+  return <span className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-semibold ${TONES[tone]}`}>{children}</span>;
 }
 
 const STATUS_TONE: Partial<Record<ShipmentStatus, Tone>> = {

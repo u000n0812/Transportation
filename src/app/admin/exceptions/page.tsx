@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { EXCEPTION_LABELS, exceptionBoard } from '@/server/modules/exceptions/exception.service';
+import { DETECTED_LABELS, EXCEPTION_LABELS, exceptionBoard } from '@/server/modules/exceptions/exception.service';
 import { Badge, Empty, PageHeader } from '@/components/ui';
 import { ActionButton } from '@/components/ActionButton';
 import { formatSeoul } from '@/server/lib/clock';
@@ -17,7 +17,7 @@ export default async function ExceptionsPage() {
           <ul className="space-y-1 text-sm">
             {ex.detected.map((d, i) => (
               <li key={i} className="flex flex-wrap gap-2">
-                <Badge tone="amber">{EXCEPTION_LABELS[d.type] ?? d.type}</Badge>
+                <Badge tone="amber">{DETECTED_LABELS[d.type] ?? d.type}</Badge>
                 {d.shipmentId && (
                   <Link className="font-mono text-brand-700" href={`/admin/shipments/${d.shipmentId}`}>
                     {d.code}

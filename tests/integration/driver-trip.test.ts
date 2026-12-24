@@ -171,7 +171,7 @@ describe('기사 운행 일정 보드 → 운행 확정 → 결제(24시간) →
     await startRoute(driver.actor, res.routeId);
     const [stopA] = await getDb().select().from(routeStops).where(and(eq(routeStops.bookingId, a.booking.id), eq(routeStops.status, 'PENDING')));
     await arriveStop(driver.actor, stopA!.id);
-    await completeStop(driver.actor, stopA!.id, { receiverName: '수령인', receiverConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
+    await completeStop(driver.actor, stopA!.id, { receiverName: '수령인', receiverConfirmed: true, itemsConfirmed: true, photoFileIds: [], mockPhoto: true, installationCompleted: false });
 
     setClock(() => seoulDateTime(date, '17:00'));
     try {

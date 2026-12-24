@@ -1,9 +1,11 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { and, eq, inArray } from 'drizzle-orm';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { DbOrTx } from '../../db/client';
 import { files } from '../../db/schema';
 import { randomToken } from '../../lib/crypto';
 import { AppError } from '../../lib/errors';
+import { env } from '../../config/env';
 
 export type FilePurpose = (typeof files.$inferInsert)['purpose'];
 
@@ -11,6 +13,7 @@ export type FilePurpose = (typeof files.$inferInsert)['purpose'];
 export interface StorageProvider {
   readonly name: string;
   put(key: string, data: Buffer, mime: string): Promise<void>;
+  get(key: string): Promise<Buffer>;
 }
 
 export class LocalStorageProvider implements StorageProvider {
@@ -21,6 +24,11 @@ export class LocalStorageProvider implements StorageProvider {
     if (!full.startsWith(this.root)) throw new AppError('BAD_REQUEST', '잘못된 파일 경로');
     await mkdir(path.dirname(full), { recursive: true });
     await writeFile(full, data);
+  }
+  async get(key: string): Promise<Buffer> {
+    const full = path.join(this.root, key);
+    if (!full.startsWith(this.root)) throw new AppError('BAD_REQUEST', '잘못된 파일 경로');
+    return readFile(full);
   }
 }
 
@@ -44,9 +52,18 @@ export async function saveUpload(db: DbOrTx, args: { data: Buffer; mime: string;
 
 /** 실제 사진 대신 기록만 남기는 mock 사진 (개발/데모용) */
 export async function createMockPhoto(db: DbOrTx, args: { purpose: FilePurpose; shipmentId: string | null; uploadedBy: string | null }) {
+  // 증빙 사진이 실제로 없으면 완료·검수·클레임의 근거가 되지 않는다
+  if (env().APP_ENV === 'production') throw new AppError('VALIDATION_ERROR', '운영 환경에서는 실제 사진을 첨부해야 합니다.');
   const [f] = await db
     .insert(files)
     .values({ storageProvider: 'mock', storageKey: `mock/${args.purpose.toLowerCase()}/${randomToken(8)}.jpg`, mime: 'image/jpeg', sizeBytes: 0, purpose: args.purpose, shipmentId: args.shipmentId, uploadedBy: args.uploadedBy, isMock: true })
     .returning();
   return f!;
+}
+
+/** 증빙으로 붙인 사진이 정말 이 배송 건의 사진인지 확인 (다른 건의 사진이나 임의 id 로 증빙을 대신하지 못하게) */
+export async function assertShipmentPhotos(db: DbOrTx, ids: string[], shipmentId: string): Promise<void> {
+  if (!ids.length) return;
+  const owned = await db.select({ id: files.id }).from(files).where(and(inArray(files.id, ids), eq(files.shipmentId, shipmentId)));
+  if (owned.length !== new Set(ids).size) throw new AppError('VALIDATION_ERROR', '첨부 사진이 이 배송 건의 파일이 아닙니다.');
 }

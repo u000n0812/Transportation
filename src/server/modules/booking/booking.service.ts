@@ -1,4 +1,4 @@
-import { and, asc, between, desc, eq, inArray, lt } from 'drizzle-orm';
+import { and, asc, between, desc, eq, gt, inArray, lt } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb, type DbOrTx, type Tx } from '../../db/client';
 import {
@@ -12,6 +12,8 @@ import {
   driverReplacements,
   driverShifts,
   drivers,
+  extraCharges,
+  files,
   inbounds,
   merchantProducts,
   merchants,
@@ -21,17 +23,20 @@ import {
   products,
   proofsOfDelivery,
   quotes,
+  returnRequests,
   routeStops,
   routes,
   shipmentItems,
   shipments,
   shipmentStatusHistory,
+  supportMessages,
+  supportTickets,
   vehicles,
   type SiteConditions,
 } from '../../db/schema';
 import { AppError, forbidden, notFound } from '../../lib/errors';
 import { decryptPII, sha256 } from '../../lib/crypto';
-import { addDays, hhmmToMinutes, now, seoulDate } from '../../lib/clock';
+import { addDays, hhmmToMinutes, now, seoulDate, seoulDateTime } from '../../lib/clock';
 import { shortCode } from '../../lib/ids';
 import { env } from '../../config/env';
 import type { SessionUser } from '../../auth/session';
@@ -55,7 +60,9 @@ import { assertShipmentAccess, transitionShipment, type ShipmentRow } from '../s
 import { cancellationStage } from '../shipments/state-machine';
 import { notify } from '../notifications/notification.service';
 import { recomputeRouteTimings } from '../dispatch/dispatch.service';
-import { cancelPayoutForBooking, schedulePayout } from '../payouts/payout.service';
+import { buildPolicySnapshot, guaranteeOf, noDriverCutoffDate } from '../guarantee/guarantee';
+import { returnOptions } from '../returns/return-policy';
+import { addDriverPay, cancelPayoutForBooking, schedulePayout } from '../payouts/payout.service';
 import type { QuoteResult } from '../pricing/pricing-engine';
 
 // ------------------------------------------------------------------ access
@@ -170,10 +177,17 @@ export async function getBookingContext(access: CustomerAccess, user: SessionUse
         ).length
       : null;
   const pod = (await db.select().from(proofsOfDelivery).where(eq(proofsOfDelivery.shipmentId, s.id)).limit(1))[0] ?? null;
+  const podFiles = pod?.photoFileIds.length ? await db.select({ id: files.id }).from(files).where(and(inArray(files.id, pod.photoFileIds), eq(files.isMock, false))) : [];
   const shipmentClaims = await db.select().from(claims).where(eq(claims.shipmentId, s.id)).orderBy(desc(claims.createdAt));
-  const payment = lastBooking ? ((await db.select().from(payments).where(eq(payments.bookingId, lastBooking.id)).orderBy(desc(payments.createdAt)).limit(1))[0] ?? null) : null;
+  const payment = lastBooking ? ((await db.select().from(payments).where(and(eq(payments.bookingId, lastBooking.id), eq(payments.purpose, 'BOOKING'))).orderBy(desc(payments.createdAt)).limit(1))[0] ?? null) : null;
   const policy = await getSetting('cancellation_policy', db);
+  // 이미 신청한 예약에는 신청 때 보여준 조건을, 아직이면 지금 신청했을 때 적용될 조건을 보여준다
+  const terms = lastBooking ? await guaranteeOf(db, lastBooking) : await buildPolicySnapshot(db);
   const stage = cancellationStage(s.status, Boolean(booking));
+  const charges = lastBooking ? await db.select().from(extraCharges).where(eq(extraCharges.bookingId, lastBooking.id)).orderBy(desc(extraCharges.createdAt)) : [];
+  const [ret] = await db.select().from(returnRequests).where(eq(returnRequests.shipmentId, s.id)).orderBy(desc(returnRequests.createdAt)).limit(1);
+  const tickets = await db.select().from(supportTickets).where(and(eq(supportTickets.shipmentId, s.id), eq(supportTickets.requester, 'CUSTOMER'))).orderBy(desc(supportTickets.createdAt)).limit(10);
+  const ticketMsgs = tickets.length ? await db.select().from(supportMessages).where(inArray(supportMessages.ticketId, tickets.map((t) => t.id))).orderBy(asc(supportMessages.createdAt)) : [];
   // 결제 전 확정 정보: 기사가 운행을 확정한 예약에 한해 실제 묶인 차량·기사·인원·재고를 보여준다
   let assurance = null;
   if (booking?.driverConfirmedAt) {
@@ -230,11 +244,15 @@ export async function getBookingContext(access: CustomerAccess, user: SessionUse
     assurance,
     payment: payment ? { id: payment.id, status: payment.status, amountKrw: payment.amountKrw } : null,
     history: history.map((h) => ({ status: h.newStatus, at: h.createdAt, reason: h.reason })),
-    delivery: stop ? { plannedArrivalAt: stop.stop.plannedArrivalAt, actualArrivalAt: stop.stop.actualArrivalAt, status: stop.stop.status, routeStatus: stop.routeStatus, driverName: stop.driverName, stopsAhead } : null,
+    delivery: stop ? { plannedArrivalAt: stop.stop.etaAt ?? stop.stop.plannedArrivalAt, delayed: Boolean(stop.stop.lateFlaggedAt), actualArrivalAt: stop.stop.actualArrivalAt, status: stop.stop.status, routeStatus: stop.routeStatus, driverName: stop.driverName, stopsAhead } : null,
     locationMode: env().LOCATION_TRACKING_MODE,
-    pod: pod ? { deliveredAt: pod.deliveredAt, receiverName: pod.receiverName, photos: pod.photoFileIds.length } : null,
-    claims: shipmentClaims.map((c) => ({ id: c.id, code: c.code, type: c.claimType, status: c.status, createdAt: c.createdAt })),
-    cancellation: { stage, policy: policy.stages[stage] ?? { allowed: false, feeKrw: 0 }, note: policy.note },
+    pod: pod ? { deliveredAt: pod.deliveredAt, receiverName: pod.receiverName, photos: pod.photoFileIds.length, photoIds: podFiles.map((f) => f.id) } : null,
+    claims: shipmentClaims.map((c) => ({ id: c.id, code: c.code, type: c.claimType, status: c.status, createdAt: c.createdAt, dueAt: c.dueAt, resolutionNote: c.resolutionNote, remedy: c.remedy, merchantResponse: c.merchantResponse })),
+    terms,
+    returns: { options: returnOptions(s.status, pod?.deliveredAt ?? null, terms), request: ret ? { code: ret.code, status: ret.status, reason: ret.reason, customerFeeKrw: ret.customerFeeKrw, refundedDeliveryKrw: ret.refundedDeliveryKrw, createdAt: ret.createdAt } : null },
+    extraCharges: charges.map((x) => ({ id: x.id, label: x.label, quantity: x.quantity, amountKrw: x.amountKrw, reason: x.reason, status: x.status })),
+    tickets: tickets.map((t) => ({ id: t.id, code: t.code, category: t.category, status: t.status, dueAt: t.dueAt, messages: ticketMsgs.filter((m) => m.ticketId === t.id).map((m) => ({ author: m.author, body: m.body, at: m.createdAt })) })),
+    cancellation: { stage, policy: terms.cancelStages[stage] ?? { allowed: false, feeKrw: 0 }, note: policy.note },
   };
 }
 
@@ -333,10 +351,12 @@ export async function listAvailableSlots(access: CustomerAccess, user: SessionUs
   const booking = await getSetting('booking', db);
   const today = seoulDate();
   const horizonEnd = addDays(today, booking.horizonDays);
+  // 전날 기사 확정 마감 시각이 지난 날짜는 신청받지 않는다 (받아도 기사가 확정되지 않아 바로 정리됨)
+  const cutoff = noDriverCutoffDate(await getSetting('service_guarantee', db));
   const rows = await db
     .select()
     .from(deliverySlots)
-    .where(and(eq(deliverySlots.zone, addr.zone), between(deliverySlots.date, bookability.earliestDate, horizonEnd)))
+    .where(and(eq(deliverySlots.zone, addr.zone), between(deliverySlots.date, bookability.earliestDate, horizonEnd), gt(deliverySlots.date, cutoff)))
     .orderBy(asc(deliverySlots.date), asc(deliverySlots.windowStart));
 
   // 인력/차량 가능성: 해당 날짜에 (필요 인원 충족 + 적재 가능 차량 + 시간대를 근무로 커버하는) 팀이 있어야 한다.
@@ -402,6 +422,7 @@ export async function createHold(access: CustomerAccess, user: SessionUser | nul
       const bookability = await computeBookability(tx, s);
       if (!bookability.bookable) throw new AppError('NOT_BOOKABLE', bookability.reason);
       if (slot.date < bookability.earliestDate) throw new AppError('NOT_BOOKABLE', `${bookability.earliestDate} 이후 날짜만 예약할 수 있습니다.`);
+      if (slot.date <= noDriverCutoffDate(await getSetting('service_guarantee', tx))) throw new AppError('NOT_BOOKABLE', '이 날짜는 기사 확정 마감 시각이 지났습니다. 다음 날짜를 선택해 주세요.');
       const addr = s.addressId ? (await tx.select().from(addresses).where(eq(addresses.id, s.addressId)))[0] : undefined;
       if (!addr?.serviceable || addr.zone !== slot.zone) throw new AppError('NOT_BOOKABLE', '배송지 권역의 시간대가 아닙니다.');
       if (!s.siteConditions) throw new AppError('VALIDATION_ERROR', '현장 조건을 먼저 입력해 주세요.');
@@ -487,6 +508,7 @@ export async function createBooking(access: CustomerAccess, user: SessionUser | 
         provisional: bookability.bookable ? bookability.provisional : true,
         quoteSnapshot: fresh.result as unknown as Record<string, unknown>,
         totalKrw: fresh.result.totalKrw,
+        policySnapshot: await buildPolicySnapshot(tx),
       })
       .returning();
     await convertSoftHoldToReserved(tx, hold.slotId, hold.units);
@@ -579,26 +601,34 @@ export async function cancelBooking(actorOrAccess: { actor: Actor } | { access: 
       await assertShipmentAccess(tx, s0!, actor);
     }
     if (!['PENDING_PAYMENT', 'CONFIRMED'].includes(b.status)) throw new AppError('CONFLICT', '취소할 수 없는 예약 상태입니다.');
+    // 운영자 취소는 회사 책임: 어느 단계든 공제 없이 전액 환불하고 사유를 고객에게 알린다
+    const byCompany = actor.role === 'ROLE_ADMIN';
     const stopRouteId = await detachBookingFromRoute(tx, b.id);
     const [s] = await tx.select().from(shipments).where(eq(shipments.id, b.shipmentId));
     const stage = cancellationStage(s!.status, true);
-    const policy = await getSetting('cancellation_policy', tx);
-    const rule = policy.stages[stage] ?? { allowed: false, feeKrw: 0 };
-    if (!rule.allowed && actor.role !== 'ROLE_ADMIN') throw new AppError('CONFLICT', '배송 출발 이후에는 취소할 수 없습니다. 고객센터로 문의해 주세요.');
+    if (stage === 'AFTER_DEPARTURE' && byCompany) throw new AppError('CONFLICT', '배송 출발 이후에는 예약 취소가 아니라 기사 화면의 배송 실패로 처리해 주세요. 환불과 기사 보상이 함께 처리됩니다.');
+    const rule = (await guaranteeOf(tx, b)).cancelStages[stage] ?? { allowed: false, feeKrw: 0 };
+    if (!rule.allowed && !byCompany) throw new AppError('CONFLICT', '배송 출발 이후에는 취소할 수 없습니다. 예약 링크의 문의로 알려 주세요.');
     await releaseBookingCapacity(tx, b);
     await cancelPayoutForBooking(tx, b.id);
     await tx.update(driverReplacements).set({ status: 'CANCELLED', resolvedAt: now() }).where(and(eq(driverReplacements.bookingId, b.id), inArray(driverReplacements.status, ['OPEN', 'ESCALATED'])));
-    const fee = Math.min(rule.feeKrw, b.totalKrw);
-    await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: stage, cancelFeeKrw: fee, updatedAt: now() }).where(eq(bookings.id, b.id));
+    const fee = byCompany ? 0 : Math.min(rule.feeKrw, b.totalKrw);
+    // 배송일 직전 취소: 다른 일을 거절하고 비워 둔 기사에게 확정 보상액의 일부 지급 (비율 가정값)
+    if (stopRouteId && b.status === 'CONFIRMED') {
+      const g = await getSetting('service_guarantee', tx);
+      if (now().getTime() >= seoulDateTime(b.deliveryDate, '00:00').getTime() - g.lateCancelHours * 3_600_000)
+        await addDriverPay(tx, { kind: 'LATE_CANCEL', refId: b.id, bookingId: b.id, routeId: stopRouteId, amountKrw: Math.round((b.driverPayKrw ?? 0) * g.lateCancelPayRate) });
+    }
+    await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: byCompany ? `COMPANY_${stage}` : stage, cancelFeeKrw: fee, updatedAt: now() }).where(eq(bookings.id, b.id));
     if (stopRouteId) await recomputeRouteTimings(tx, stopRouteId);
     if (s!.status === 'ALLOCATED') {
       await transitionShipment(tx, s!.id, 'BOOKING_AVAILABLE', SYSTEM_ACTOR, { reason: `예약 취소(배차 후): ${reason}` });
     } else if (s!.status === 'BOOKED') {
       await transitionShipment(tx, s!.id, 'BOOKING_AVAILABLE', SYSTEM_ACTOR, { reason: `예약 취소: ${reason}` });
     }
-    await audit(tx, actor, 'booking.cancel', 'booking', b.id, { stage, fee, reason });
+    await audit(tx, actor, 'booking.cancel', 'booking', b.id, { stage, fee, reason, byCompany });
     await analytics.track('booking_cancelled', { shipmentId: b.shipmentId, userId: actor.userId, properties: { stage, bookingId: b.id } }, tx);
-    await notify(tx, 'BOOKING_CHANGED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { message: '예약이 취소되었습니다.' } });
+    await notify(tx, 'BOOKING_CHANGED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { message: byCompany ? `회사 사정으로 예약이 취소되었습니다(사유: ${reason}). 결제하신 금액은 전액 환불됩니다.` : '예약이 취소되었습니다.' } });
     const [pay] = await tx.select().from(payments).where(and(eq(payments.bookingId, b.id), eq(payments.status, 'CONFIRMED')));
     return { bookingId: b.id, stage, feeKrw: fee, refundKrw: pay ? pay.amountKrw - fee : 0, paymentId: pay?.id ?? null, actor };
   });

@@ -9,6 +9,7 @@ const NAV: Array<[string, string]> = [
   ['/merchant/orders/new', '주문 등록'],
   ['/merchant/products', '상품'],
   ['/merchant/claims', '클레임'],
+  ['/merchant/support', '문의'],
   ['/merchant/export', '정산 export'],
 ];
 

@@ -1,10 +1,11 @@
-import { and, asc, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lt, lte, notInArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../../db/client';
-import { bookings, inbounds, shipmentExceptions, shipments, vehicles, deliveryTeams, driverShifts } from '../../db/schema';
+import { bookings, claims, supportTickets, inbounds, shipmentExceptions, shipments, vehicles, deliveryTeams, driverShifts } from '../../db/schema';
 import { addDays, now, seoulDate } from '../../lib/clock';
 import { audit, type Actor } from '../audit/audit.service';
 import { notFound } from '../../lib/errors';
+import { getSetting } from '../settings/settings.service';
 
 export const EXCEPTION_LABELS: Record<string, string> = {
   INBOUND_DELAY: '입고 지연',
@@ -28,6 +29,9 @@ export const EXCEPTION_LABELS: Record<string, string> = {
   REDELIVERY: '재배송',
   OTHER: '기타',
 };
+
+/** 기록되지 않고 데이터에서 감지만 하는 항목 */
+export const DETECTED_LABELS: Record<string, string> = { ...EXCEPTION_LABELS, NO_DRIVER: '기사 미확정', CLAIM_OVERDUE: '클레임 기한 초과', TICKET_OVERDUE: '문의 답변 기한 초과' };
 
 export const CreateExceptionSchema = z.object({
   shipmentId: z.string().uuid().optional().nullable(),
@@ -101,7 +105,27 @@ export async function exceptionBoard() {
     .from(bookings)
     .innerJoin(shipments, eq(shipments.id, bookings.shipmentId))
     .where(and(eq(bookings.status, 'CONFIRMED'), eq(bookings.deliveryDate, tomorrow), eq(shipments.status, 'BOOKED')));
+  const { noDriverAlertDays } = await getSetting('service_guarantee', db);
+  const noDriver = await db
+    .select({ id: shipments.id, code: shipments.code, date: bookings.deliveryDate, w: bookings.windowStart })
+    .from(bookings)
+    .innerJoin(shipments, eq(shipments.id, bookings.shipmentId))
+    .where(and(eq(bookings.status, 'PENDING_PAYMENT'), isNull(bookings.driverConfirmedAt), lte(bookings.deliveryDate, addDays(today, noDriverAlertDays))))
+    .orderBy(asc(bookings.deliveryDate));
+  const overdueClaims = await db
+    .select({ id: shipments.id, code: shipments.code, claim: claims.code })
+    .from(claims)
+    .innerJoin(shipments, eq(shipments.id, claims.shipmentId))
+    .where(and(notInArray(claims.status, ['RESOLVED', 'REJECTED']), lt(claims.dueAt, now())));
+  const overdueTickets = await db
+    .select({ id: shipments.id, code: shipments.code, ticket: supportTickets.code, requester: supportTickets.requester })
+    .from(supportTickets)
+    .leftJoin(shipments, eq(shipments.id, supportTickets.shipmentId))
+    .where(and(eq(supportTickets.status, 'OPEN'), lt(supportTickets.dueAt, now())));
   const detected = [
+    ...overdueTickets.map((d) => ({ type: 'TICKET_OVERDUE', shipmentId: d.id, code: d.code, note: `${d.requester} 문의 ${d.ticket} 답변 기한 초과` })),
+    ...noDriver.map((d) => ({ type: 'NO_DRIVER', shipmentId: d.id, code: d.code, note: `${d.date} ${d.w} 신청, 확정한 기사 없음 (전날 정리 예정)` })),
+    ...overdueClaims.map((d) => ({ type: 'CLAIM_OVERDUE', shipmentId: d.id, code: d.code, note: `클레임 ${d.claim} 처리 기한 초과` })),
     ...delayed.map((d) => ({ type: 'INBOUND_DELAY', shipmentId: d.id, code: d.code, note: `ETA ${d.eta} 경과, 미입고` })),
     ...needsResched.map((d) => ({ type: 'ETA_CHANGED_AFTER_BOOKING', shipmentId: d.id, code: d.code, note: `예약일 ${d.date} 재조정 필요` })),
     ...notArrivedSoon.map((d) => ({ type: 'INBOUND_DELAY', shipmentId: d.id, code: d.code, note: `${d.date} 배송 예약, 현재 ${d.status}` })),

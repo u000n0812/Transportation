@@ -40,7 +40,11 @@ export default async function InboundPage() {
                 <td className="whitespace-nowrap">{r.booking ? `${r.booking.deliveryDate} ${r.booking.windowStart}${r.booking.needsReschedule ? ' (재조정 필요)' : ''}` : '-'}</td>
                 <td>
                   {['INBOUND_PENDING', 'INBOUND_CONFIRMED'].includes(r.status) && <ActionButton endpoint={`/api/admin/shipments/${r.id}`} body={{ action: 'arrive' }} label="도착" />}
-                  {r.status === 'INSPECTION_PENDING' && <ActionButton endpoint={`/api/admin/shipments/${r.id}`} body={{ action: 'inspect', result: 'OK', mockPhoto: true, photoFileIds: [] }} label="검수 정상" />}
+                  {r.status === 'INSPECTION_PENDING' && (
+                    <a className="btn-primary btn-sm" href={`/admin/shipments/${r.id}`}>
+                      검수하기
+                    </a>
+                  )}
                 </td>
               </tr>
             ))}

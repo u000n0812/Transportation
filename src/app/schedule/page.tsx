@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { getPublicAvailability } from '@/server/modules/booking/public-availability';
 import { seoulDate } from '@/server/lib/clock';
 import { evaluateDesiredDate } from '@/shared/desired-date';
+import { ESTIMATE_ITEMS, publicEstimate } from '@/server/modules/pricing/public-estimate';
 
 export const dynamic = 'force-dynamic';
 export const metadata = { title: '배송 가능 일정 | BigSlot' };
@@ -14,7 +15,7 @@ const label = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}
  * 공개 배송 일정 (로그인 불필요): 가구를 사기 전에도 우리 동네에 언제 받을 수 있는지 확인.
  * 고객 정보·예약 건수·잔여 수치는 노출하지 않는다.
  */
-export default async function SchedulePage({ searchParams }: { searchParams: Promise<{ district?: string; want?: string }> }) {
+export default async function SchedulePage({ searchParams }: { searchParams: Promise<{ district?: string; want?: string; item?: string; floor?: string; lift?: string }> }) {
   const sp = await searchParams;
   const data = await getPublicAvailability(sp.district ?? null);
   const want = sp.want && /^\d{4}-\d{2}-\d{2}$/.test(sp.want) ? sp.want : null;
@@ -22,6 +23,9 @@ export default async function SchedulePage({ searchParams }: { searchParams: Pro
     want && data.district
       ? evaluateDesiredDate({ desired: want, today: seoulDate(), earliestDate: data.from, horizonEnd: data.to, dates: data.days.map((d) => ({ date: d.date, fits: d.windows.some((w) => w.status !== 'FULL') })) })
       : null;
+  const floor = Math.min(80, Math.max(1, Number(sp.floor) || 1));
+  const lift = sp.lift !== 'no';
+  const est = data.district && sp.item ? await publicEstimate({ district: data.district, itemKey: sp.item, floor, hasElevator: lift, date: want }) : null;
   return (
     <main className="mx-auto max-w-xl space-y-4 px-4 py-6">
       <header>
@@ -46,7 +50,35 @@ export default async function SchedulePage({ searchParams }: { searchParams: Pro
           희망 수령일 (선택)
         </label>
         <input id="want" name="want" type="date" className="input" min={data.from} defaultValue={want ?? ''} />
-        <button className="btn-primary w-full">일정 보기</button>
+        <label className="label" htmlFor="item">
+          살 가구 (선택 — 배송비 미리 보기)
+        </label>
+        <select id="item" name="item" className="input" defaultValue={sp.item ?? ''}>
+          <option value="">선택 안 함</option>
+          {Object.entries(ESTIMATE_ITEMS).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v.label}
+            </option>
+          ))}
+        </select>
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="label" htmlFor="floor">
+              층수
+            </label>
+            <input id="floor" name="floor" type="number" min={1} max={80} className="input" defaultValue={floor} />
+          </div>
+          <div>
+            <label className="label" htmlFor="lift">
+              엘리베이터
+            </label>
+            <select id="lift" name="lift" className="input" defaultValue={lift ? 'yes' : 'no'}>
+              <option value="yes">있음</option>
+              <option value="no">없음</option>
+            </select>
+          </div>
+        </div>
+        <button className="btn-primary w-full">일정·배송비 보기</button>
       </form>
 
       {check && (
@@ -55,6 +87,24 @@ export default async function SchedulePage({ searchParams }: { searchParams: Pro
             {label(want!)} · {check.message}
           </p>
           {check.alternatives.length > 0 && <p className="mt-1">가까운 가능일: {check.alternatives.map(label).join(', ')}</p>}
+        </section>
+      )}
+
+      {est && (
+        <section className="card space-y-1 text-sm" data-testid="public-estimate">
+          <h2 className="font-semibold">
+            예상 배송비 {est.fromKrw.toLocaleString('ko-KR')}원{est.toKrw > est.fromKrw ? ` ~ ${est.toKrw.toLocaleString('ko-KR')}원` : ''}
+          </h2>
+          <ul className="text-slate-600">
+            {est.lines.map((l) => (
+              <li key={l.label} className="flex justify-between">
+                <span>{l.label}</span>
+                <span>{l.amountKrw.toLocaleString('ko-KR')}원</span>
+              </li>
+            ))}
+          </ul>
+          <p>단순 변심 반품비: {est.returnFeeKrw.toLocaleString('ko-KR')}원 · 하자·오배송·파손: 0원</p>
+          <p className="text-xs text-slate-500">가정값(SAMPLE) 가격표로 계산했습니다. {est.note} 정확한 금액은 주문 후 예약 링크에서 결제 전에 확정됩니다.</p>
         </section>
       )}
 

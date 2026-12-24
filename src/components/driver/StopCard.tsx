@@ -2,7 +2,8 @@
 
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
-import { api, errorText } from '../client-api';
+import { api, errorText, uploadPhoto } from '../client-api';
+import { TicketForm } from '../SupportThread';
 
 export type StopView = {
   id: string;
@@ -23,7 +24,10 @@ export type StopView = {
   window: string;
   plannedArrival: string;
   failReason: string | null;
+  extraCharges: Array<{ id: string; label: string; quantity: number; amountKrw: number; status: string }>;
 };
+export type ExtraOption = { code: string; label: string; amountKrw: number; unitLabel: string | null };
+const EXTRA_STATUS: Record<string, string> = { PROPOSED: '고객 승인 대기', APPROVED: '승인·결제 완료', REJECTED: '거절 (청구 안 함)' };
 
 const FAIL_REASONS: Array<[string, string]> = [
   ['CUSTOMER_ABSENT', '고객 부재'],
@@ -45,11 +49,14 @@ const EXCEPTIONS: Array<[string, string]> = [
 ];
 const STOP_LABEL: Record<string, string> = { PENDING: '대기', ARRIVED: '도착', INSTALLING: '설치 중', COMPLETED: '완료', FAILED: '실패' };
 
-export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopView; routeStarted: boolean; requiresInstall: boolean }) {
+export function StopCard({ stop, routeStarted, requiresInstall, extraOptions }: { stop: StopView; routeStarted: boolean; requiresInstall: boolean; extraOptions: ExtraOption[] }) {
   const router = useRouter();
-  const [mode, setMode] = useState<'none' | 'complete' | 'fail' | 'exception'>('none');
+  const [mode, setMode] = useState<'none' | 'complete' | 'fail' | 'exception' | 'extra' | 'help'>('none');
   const [receiver, setReceiver] = useState(stop.customerName);
   const [confirmed, setConfirmed] = useState(false);
+  const [itemsOk, setItemsOk] = useState(false);
+  const [exCode, setExCode] = useState(extraOptions[0]?.code ?? '');
+  const [exQty, setExQty] = useState(1);
   const [install, setInstall] = useState(requiresInstall);
   const [photoId, setPhotoId] = useState<string | null>(null);
   const [mockPhoto, setMockPhoto] = useState(false);
@@ -134,13 +141,44 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
               {pickup ? '집하 실패' : '배송 실패'}
             </button>
           )}
+          {!pickup && (stop.status === 'ARRIVED' || stop.status === 'INSTALLING') && extraOptions.length > 0 && (
+            <button className="btn-secondary btn-sm" onClick={() => setMode('extra')} data-testid="extra-open">
+              추가 작업 제안
+            </button>
+          )}
           <button className="btn-secondary btn-sm" onClick={() => setMode('exception')}>
             현장 이슈 보고
+          </button>
+          <button className="btn-secondary btn-sm" onClick={() => setMode('help')} data-testid="help-open">
+            운영팀에 도움 요청
           </button>
         </div>
       )}
       {!done && !routeStarted && <p className="mt-2 text-xs text-slate-400">배송 시작 후 처리할 수 있습니다.</p>}
 
+      {stop.extraCharges.map((x) => (
+        <p key={x.id} className="mt-1 text-xs text-slate-600">
+          추가 작업 {x.label} ×{x.quantity} · {x.amountKrw.toLocaleString('ko-KR')}원 · <b>{EXTRA_STATUS[x.status] ?? x.status}</b>
+        </p>
+      ))}
+      {mode === 'help' && <TicketForm shipmentId={stop.shipmentId} categories={['FIELD_HELP']} />}
+      {mode === 'extra' && (
+        <div className="mt-3 space-y-2 rounded-lg bg-slate-50 p-3">
+          <p className="text-xs text-slate-600">견적에 없던 작업만 제안하세요. 고객이 예약 링크에서 승인해야 결제되고, 승인된 금액은 전액 기사에게 지급됩니다. 현금으로 받지 않습니다.</p>
+          <select aria-label="추가 작업 항목" className="input" value={exCode} onChange={(e) => setExCode(e.target.value)}>
+            {extraOptions.map((o) => (
+              <option key={o.code} value={o.code}>
+                {o.label} ({o.amountKrw.toLocaleString('ko-KR')}원/{o.unitLabel ?? '건'})
+              </option>
+            ))}
+          </select>
+          <input aria-label="수량" className="input" type="number" min={1} max={20} value={exQty} onChange={(e) => setExQty(Number(e.target.value))} />
+          <input aria-label="추가 작업 사유" className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="사유 (고객에게 보입니다)" />
+          <button className="btn-primary w-full" disabled={busy || note.trim().length < 2} data-testid="extra-submit" onClick={() => call(`/api/driver/stops/${stop.id}/extra-charge`, { ruleCode: exCode, quantity: exQty, reason: note })}>
+            고객에게 승인 요청
+          </button>
+        </div>
+      )}
       {mode === 'complete' && (
         <div className="mt-3 space-y-2 rounded-lg bg-slate-50 p-3">
           <label className="label" htmlFor={`recv-${stop.id}`}>
@@ -159,14 +197,9 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
               onChange={async (e) => {
                 const file = e.target.files?.[0];
                 if (!file) return;
-                const fd = new FormData();
-                fd.set('file', file);
-                fd.set('purpose', 'DELIVERY');
-                fd.set('shipmentId', stop.shipmentId);
-                const res = await fetch('/api/files', { method: 'POST', body: fd });
-                const j = (await res.json()) as { ok: boolean; data?: { id: string }; error?: { message: string } };
-                if (j.ok && j.data) setPhotoId(j.data.id);
-                else setErr(j.error?.message ?? '업로드 실패');
+                const j = await uploadPhoto(file, 'DELIVERY', stop.shipmentId);
+                if (j.ok) setPhotoId(j.data.id);
+                else setErr(errorText(j));
               }}
             />
             {photoId && <p className="text-xs text-emerald-700">사진 업로드 완료</p>}
@@ -182,14 +215,18 @@ export function StopCard({ stop, routeStarted, requiresInstall }: { stop: StopVi
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} data-testid="receiver-confirm" /> {pickup ? '상품 인수 확인' : '고객 수령 확인'}
           </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={itemsOk} onChange={(e) => setItemsOk(e.target.checked)} data-testid="items-confirm" /> 상품명·수량을 함께 확인함 ({stop.items.join(', ')})
+          </label>
           <button
             className="btn-primary w-full"
-            disabled={busy || !confirmed || (!photoId && !mockPhoto)}
+            disabled={busy || !confirmed || !itemsOk || (!photoId && !mockPhoto)}
             data-testid="stop-complete-submit"
             onClick={() =>
               call(`/api/driver/stops/${stop.id}/complete`, {
                 receiverName: receiver,
                 receiverConfirmed: confirmed,
+                itemsConfirmed: itemsOk,
                 photoFileIds: photoId ? [photoId] : [],
                 mockPhoto,
                 installationCompleted: install && !pickup,

@@ -1,5 +1,5 @@
 import { and, eq } from 'drizzle-orm';
-import { getDb } from '../../db/client';
+import { getDb, type Tx } from '../../db/client';
 import { bookings, paymentWebhookEvents, payments, refunds } from '../../db/schema';
 import { AppError, forbidden, notFound } from '../../lib/errors';
 import { now } from '../../lib/clock';
@@ -115,7 +115,7 @@ export async function handlePaymentWebhook(rawBody: string, headers: Headers) {
     const [p] = await db.select().from(payments).where(and(eq(payments.provider, paymentProvider.name), eq(payments.providerPaymentId, evt.providerPaymentId)));
     if (!p) throw notFound('결제');
     if (evt.amountKrw !== p.amountKrw) throw new AppError('PAYMENT_FAILED', 'webhook 금액 불일치');
-    if (evt.type === 'PAYMENT_CONFIRMED') await confirmPayment(p.id, { actor: SYSTEM_ACTOR });
+    if (evt.type === 'PAYMENT_CONFIRMED' && p.purpose === 'BOOKING') await confirmPayment(p.id, { actor: SYSTEM_ACTOR });
     await db.update(paymentWebhookEvents).set({ processedAt: now() }).where(eq(paymentWebhookEvents.id, inserted[0].id));
     return { duplicate: false };
   } catch (e) {
@@ -126,21 +126,23 @@ export async function handlePaymentWebhook(rawBody: string, headers: Headers) {
 }
 
 export async function refundPayment(actor: Actor, paymentId: string, amountKrw: number, reason: string, idempotencyKey: string) {
-  const db = getDb();
-  return db.transaction(async (tx) => {
-    const [dup] = await tx.select().from(refunds).where(eq(refunds.idempotencyKey, idempotencyKey));
-    if (dup) return dup;
-    const [p] = await tx.select().from(payments).where(eq(payments.id, paymentId)).for('update');
-    if (!p) throw notFound('결제');
-    if (!['CONFIRMED', 'PARTIALLY_REFUNDED'].includes(p.status)) throw new AppError('CONFLICT', '환불할 수 없는 결제 상태입니다.');
-    const refundable = p.amountKrw - p.refundedKrw;
-    const amt = Math.min(amountKrw, refundable);
-    if (amt <= 0) throw new AppError('CONFLICT', '환불 가능 금액이 없습니다.');
-    await paymentProvider.refundPayment({ providerPaymentId: p.providerPaymentId!, amountKrw: amt, reason, idempotencyKey });
-    const [r] = await tx.insert(refunds).values({ paymentId: p.id, amountKrw: amt, reason, idempotencyKey }).returning();
-    const total = p.refundedKrw + amt;
-    await tx.update(payments).set({ refundedKrw: total, status: total >= p.amountKrw ? 'REFUNDED' : 'PARTIALLY_REFUNDED' }).where(eq(payments.id, p.id));
-    await audit(tx, actor, 'payment.refund', 'payment', p.id, { amountKrw: amt, reason });
-    return r!;
-  });
+  return getDb().transaction((tx) => refundPaymentInTx(tx, actor, paymentId, amountKrw, reason, idempotencyKey));
+}
+
+/** 업무 트랜잭션 안에서 환불 (배송 실패·지연 보상·반품). 같은 key 는 한 번만 환불한다 */
+export async function refundPaymentInTx(tx: Tx, actor: Actor, paymentId: string, amountKrw: number, reason: string, idempotencyKey: string) {
+  const [dup] = await tx.select().from(refunds).where(eq(refunds.idempotencyKey, idempotencyKey));
+  if (dup) return dup;
+  const [p] = await tx.select().from(payments).where(eq(payments.id, paymentId)).for('update');
+  if (!p) throw notFound('결제');
+  if (!['CONFIRMED', 'PARTIALLY_REFUNDED'].includes(p.status)) throw new AppError('CONFLICT', '환불할 수 없는 결제 상태입니다.');
+  const refundable = p.amountKrw - p.refundedKrw;
+  const amt = Math.min(amountKrw, refundable);
+  if (amt <= 0) throw new AppError('CONFLICT', '환불 가능 금액이 없습니다.');
+  await paymentProvider.refundPayment({ providerPaymentId: p.providerPaymentId!, amountKrw: amt, reason, idempotencyKey });
+  const [r] = await tx.insert(refunds).values({ paymentId: p.id, amountKrw: amt, reason, idempotencyKey }).returning();
+  const total = p.refundedKrw + amt;
+  await tx.update(payments).set({ refundedKrw: total, status: total >= p.amountKrw ? 'REFUNDED' : 'PARTIALLY_REFUNDED' }).where(eq(payments.id, p.id));
+  await audit(tx, actor, 'payment.refund', 'payment', p.id, { amountKrw: amt, reason });
+  return r!;
 }

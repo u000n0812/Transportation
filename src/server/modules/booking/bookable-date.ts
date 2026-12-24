@@ -63,7 +63,7 @@ export function getEarliestBookableDate(input: BookabilityInput): Bookability {
 
   const reasons: Partial<Record<ShipmentStatus, string>> = {
     CREATED: '입고 정보가 아직 등록되지 않았습니다.',
-    INSPECTED_DAMAGED: '입고 검수에서 파손이 확인되어 판매업체 확인 중입니다.',
+    INSPECTED_DAMAGED: '입고 검수에서 이상(파손 또는 다른 상품)이 확인되어 판매업체 확인 중입니다.',
     CANCELLED: '취소된 배송입니다.',
     DELIVERED: '이미 배송이 완료되었습니다.',
     DELIVERY_FAILED: '배송 실패 처리 중입니다. 운영팀이 재배송 일정을 안내합니다.',

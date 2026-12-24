@@ -146,6 +146,7 @@ Sandbox와 Production 모드로 바꾸려면 adapter 구현과 키 설정, 공�
 - `docs/deployment.md`: 배포 가이드(실제 배포는 하지 않음)
 - `docs/checklist.md`: 완료 체크리스트와 MVP 제외 범위
 - `docs/market-research.md`: 기존 공차 최적화·지정일 배송 서비스와 저평점 리뷰 사유 조사(출처 포함)
+- `docs/complaint-coverage-report.md`: 조사한 불만 23개별 해결 여부, 남은 문제, 막힌 지점
 - `docs/adr/001~005`: 아키텍처 결정 기록
 
 ## 디렉터리

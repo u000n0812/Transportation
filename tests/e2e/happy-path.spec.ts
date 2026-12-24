@@ -130,15 +130,35 @@ test('6. 기사: 배송 시작 → 도착 → 사진/수령확인 → 완료', a
   await login(page, 'driver@example.test');
   page.on('dialog', (d) => d.accept());
   await page.goto(`/driver?date=${bookingDate}`);
+  // 상차 확인: 라벨·상품을 모두 체크하기 전에는 출발 버튼이 없다
   const start = page.getByRole('button', { name: '상차 완료 · 배송 시작' });
-  if (await start.isVisible()) await start.click();
+  const list = page.getByTestId('loading-checklist');
+  await expect(list).toBeVisible();
+  await expect(start).toHaveCount(0);
+  for (const box of await list.getByRole('checkbox').all()) await box.check();
+  await start.click();
   const stop = page.getByTestId(`stop-${shipmentCode}`);
   await expect(stop.getByTestId('stop-arrive')).toBeVisible();
   await stop.getByTestId('stop-arrive').click();
   await expect(stop.getByTestId('stop-status')).toHaveText('도착');
+  // 현장 추가비: 기사 제안 → 고객이 예약 링크에서 승인해야 청구
+  await stop.getByTestId('extra-open').click();
+  await stop.getByLabel('추가 작업 사유').fill('엘리베이터 점검 중');
+  await stop.getByTestId('extra-submit').click();
+  await expect(stop).toContainText('고객 승인 대기');
+  const cust = await page.context().browser()!.newContext({ viewport: { width: 375, height: 812 } });
+  const cp = await cust.newPage();
+  await cp.goto(bookingUrl.replace(/^https?:\/\/[^/]+/, ''));
+  await cp.getByTestId('extra-approve').click();
+  await expect(cp.getByTestId('extra-charges')).toContainText('승인:');
+  await cust.close();
+  await page.reload();
+  await expect(stop).toContainText('승인·결제 완료');
   await stop.getByTestId('stop-complete-open').click();
   await stop.getByTestId('mock-photo').check();
   await stop.getByTestId('receiver-confirm').check();
+  await expect(stop.getByTestId('stop-complete-submit')).toBeDisabled();
+  await stop.getByTestId('items-confirm').check();
   await stop.getByTestId('stop-complete-submit').click();
   await expect(stop.getByTestId('stop-status')).toHaveText('완료');
 });
@@ -150,4 +170,39 @@ test('7. 고객/판매사: 배송 완료 확인', async ({ page }) => {
   await login(page, 'merchant@example.test');
   await page.goto('/merchant/orders?status=DELIVERED');
   await expect(page.getByRole('link', { name: shipmentCode })).toBeVisible();
+});
+
+test('8. 배송 뒤: 문의 답변 → 하자 신고 → 고객 부담 0원 반품', async ({ page }) => {
+  page.on('dialog', (d) => d.accept());
+  const link = bookingUrl.replace(/^https?:\/\/[^/]+/, '');
+  await page.context().clearCookies();
+  await page.goto(link);
+  await page.getByTestId('support-panel').locator('summary').click();
+  await page.getByTestId('support-panel').getByLabel('문의 내용').fill('설명서가 없습니다');
+  await page.getByTestId('ticket-submit').click();
+  await expect(page.getByTestId('support-panel')).toContainText('답변 대기');
+  await page.selectOption('#ctype', 'QUALITY_DEFECT');
+  await page.getByLabel('문제 내용').fill('다리 한쪽이 흔들립니다');
+  await page.getByTestId('claim-submit').click();
+  await expect(page.getByTestId('claim-list')).toContainText('까지 처리');
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+
+  await login(page, 'admin@example.test');
+  await page.goto('/admin/support');
+  const t = page.locator('[data-testid^="ticket-"]').filter({ hasText: '설명서가 없습니다' });
+  await t.getByLabel('답변').fill('판매처에 요청했습니다.');
+  await t.getByRole('button', { name: '답변', exact: true }).click();
+  await expect(t).toContainText('답변 완료');
+
+  await page.context().clearCookies();
+  await page.goto(link);
+  await expect(page.getByTestId('support-panel')).toContainText('판매처에 요청했습니다.');
+  await page.getByTestId('return-panel').locator('summary').click();
+  await page.getByLabel('반품 사유').selectOption('CHANGE_OF_MIND');
+  await expect(page.getByTestId('return-fee')).not.toContainText('고객 부담액 0원');
+  await page.getByLabel('반품 사유').selectOption('DEFECT');
+  await expect(page.getByTestId('return-fee')).toContainText('고객 부담액 0원');
+  await page.getByTestId('return-submit').click();
+  await expect(page.getByTestId('return-status')).toContainText('접수됨');
 });

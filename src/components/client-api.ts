@@ -24,3 +24,14 @@ export function errorText(r: ApiResult<unknown>): string {
   if (d && 'violations' in d && d.violations?.length) return `${r.error.message} — ${d.violations.join(', ')}`;
   return r.error.message;
 }
+
+/** 사진 업로드. 고객은 예약 링크 토큰으로 클레임 사진만 올릴 수 있다 */
+export async function uploadPhoto(file: File, purpose: string, shipmentId: string, token?: string): Promise<ApiResult<{ id: string }>> {
+  const fd = new FormData();
+  fd.set('file', file);
+  fd.set('purpose', purpose);
+  fd.set('shipmentId', shipmentId);
+  if (token) fd.set('token', token);
+  const res = await fetch('/api/files', { method: 'POST', body: fd });
+  return (await res.json()) as ApiResult<{ id: string }>;
+}

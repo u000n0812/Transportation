@@ -17,6 +17,7 @@ const NAV: Array<[string, string]> = [
   ['/admin/vehicles', 'Vehicles'],
   ['/admin/merchants', 'Merchants'],
   ['/admin/claims', 'Claims'],
+  ['/admin/support', 'Support'],
   ['/admin/exceptions', 'Exceptions'],
   ['/admin/pricing', 'Pricing'],
   ['/admin/fees', 'Driver Fees'],

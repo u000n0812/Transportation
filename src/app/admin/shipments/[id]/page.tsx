@@ -3,6 +3,7 @@ import { requirePageUser } from '@/server/auth/page';
 import { getShipmentDetail } from '@/server/modules/shipments/shipment-query';
 import { ShipmentDetailView } from '@/components/shipments/ShipmentDetailView';
 import { EtaAndLinkActions } from '@/components/merchant/MerchantShipmentActions';
+import { canSetManually } from '@/server/modules/shipments/state-machine';
 import { AdminShipmentActions } from '@/components/admin/AdminWidgets';
 import { PageHeader } from '@/components/ui';
 
@@ -22,7 +23,7 @@ export default async function AdminShipmentPage({ params }: { params: Promise<{ 
         d={d}
         actions={
           <>
-            <AdminShipmentActions shipmentId={id} status={d.shipment.status} nextStatuses={d.nextStatuses} hasActiveBooking={hasActive} />
+            <AdminShipmentActions shipmentId={id} status={d.shipment.status} nextStatuses={d.nextStatuses.filter((to) => canSetManually(d.shipment.status, to))} hasActiveBooking={hasActive} />
             <EtaAndLinkActions shipmentId={id} canEditEta={preArrival} etaEndpoint={`/api/admin/shipments/${id}`} linkEndpoint={`/api/admin/shipments/${id}`} linkBody={{ action: 'reissue_link' }} />
           </>
         }

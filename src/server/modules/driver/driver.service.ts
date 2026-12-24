@@ -4,7 +4,9 @@ import { getDb, type DbOrTx, type Tx } from '../../db/client';
 import {
   addresses,
   bookings,
+  claims,
   driverReplacements,
+  extraCharges,
   customers,
   deliveryTeams,
   driverLocations,
@@ -26,13 +28,17 @@ import {
 } from '../../db/schema';
 import { AppError, forbidden, notFound } from '../../lib/errors';
 import { decryptPII } from '../../lib/crypto';
-import { now, seoulDate } from '../../lib/clock';
+import { formatSeoulTime, now, seoulDate, seoulDateTime } from '../../lib/clock';
+import { shortCode } from '../../lib/ids';
 import { env } from '../../config/env';
+import { getSetting } from '../settings/settings.service';
 import { audit, type Actor } from '../audit/audit.service';
 import { analytics } from '../analytics/analytics.service';
 import { notify } from '../notifications/notification.service';
 import { transitionShipment } from '../shipments/transition.service';
-import { createMockPhoto } from '../storage/storage.service';
+import { claimDueAt, guaranteeOf, refundBookingInTx } from '../guarantee/guarantee';
+import { addDriverPay, cancelPayoutForBooking } from '../payouts/payout.service';
+import { assertShipmentPhotos, createMockPhoto } from '../storage/storage.service';
 
 function requireDriver(actor: Actor): string {
   if ((actor.role === 'ROLE_DRIVER' || actor.role === 'ROLE_INSTALLER') && actor.driverId) return actor.driverId;
@@ -89,6 +95,7 @@ export async function getDriverRoutes(actor: Actor, date: string) {
           .innerJoin(merchantProducts, eq(merchantProducts.id, shipmentItems.merchantProductId))
           .where(inArray(shipmentItems.shipmentId, stops.map((x) => x.s.id)))
       : [];
+    const charges = stops.length ? await db.select().from(extraCharges).where(inArray(extraCharges.routeStopId, stops.map((x) => x.st.id))) : [];
     out.push({
       id: r.id,
       date: r.date,
@@ -114,10 +121,13 @@ export async function getDriverRoutes(actor: Actor, date: string) {
         requiredWorkers: s.requiredWorkers,
         site: s.siteConditions,
         window: p ? `${p.windowStart}-${p.windowEnd}` : b ? `${b.windowStart}-${b.windowEnd}` : '-',
-        plannedArrivalAt: st.plannedArrivalAt,
+        plannedArrivalAt: st.etaAt ?? st.plannedArrivalAt,
         actualArrivalAt: st.actualArrivalAt,
         completedAt: st.completedAt,
         failReason: st.failReason,
+        /** 상차 대상: 결제가 끝난 배송 물품 */
+        toLoad: st.kind === 'DELIVERY' && b?.status === 'CONFIRMED',
+        extraCharges: charges.filter((x) => x.routeStopId === st.id).map((x) => ({ id: x.id, label: x.label, quantity: x.quantity, amountKrw: x.amountKrw, status: x.status })),
       })),
     });
   }
@@ -129,8 +139,14 @@ async function guardRouteDate(routeDate: string) {
   if (routeDate !== seoulDate()) throw new AppError('CONFLICT', '오늘 날짜의 route 만 시작할 수 있습니다.');
 }
 
-/** 배송 시작: 상차 → 배송 출발. route 는 IN_PROGRESS 가 되어 자동 재배치 대상에서 제외된다 */
-export async function startRoute(actor: Actor, routeId: string) {
+export const StartRouteSchema = z.object({ loadedShipmentIds: z.array(z.string().uuid()).max(100) });
+
+/**
+ * 배송 시작: 상차 → 배송 출발. route 는 IN_PROGRESS 가 되어 자동 재배치 대상에서 제외된다.
+ * loadedShipmentIds 는 기사가 라벨(배송번호)과 상품명을 대조해 체크한 목록. 결제 완료 건과 정확히 같아야 출발할 수 있다 (오배송·누락 방지).
+ * 화면(API)에서는 필수이며, 생략은 seed·내부 호출에만 허용한다.
+ */
+export async function startRoute(actor: Actor, routeId: string, loadedShipmentIds?: string[]) {
   return getDb().transaction(async (tx) => {
     const route = await assertRouteMember(tx, routeId, actor);
     await guardRouteDate(route.date);
@@ -149,6 +165,12 @@ export async function startRoute(actor: Actor, routeId: string) {
       : new Set<string>();
     for (const st of deliveryStops.filter((x) => !x.bookingId || !paid.has(x.bookingId))) await tx.update(routeStops).set({ status: 'REMOVED' }).where(eq(routeStops.id, st.id));
     const stops = deliveryStops.filter((x) => x.bookingId && paid.has(x.bookingId));
+    if (loadedShipmentIds) {
+      const expected = new Set(stops.map((x) => x.shipmentId));
+      const missing = stops.filter((x) => !loadedShipmentIds.includes(x.shipmentId));
+      const wrong = loadedShipmentIds.filter((x) => !expected.has(x));
+      if (missing.length || wrong.length) throw new AppError('CONFLICT', `상차 확인이 맞지 않습니다. 미확인 ${missing.length}건, 이 운행이 아닌 상품 ${wrong.length}건. 라벨을 다시 대조하고, 상품이 없으면 문의로 알려 주세요.`);
+    }
     for (const st of stops) {
       await transitionShipment(tx, st.shipmentId, 'LOADING', actor, { reason: '상차' });
       await tx.update(inventoryUnits).set({ status: 'LOADED', releasedAt: now() }).where(eq(inventoryUnits.shipmentId, st.shipmentId));
@@ -188,6 +210,22 @@ export async function startInstall(actor: Actor, stopId: string) {
   });
 }
 
+/** 한 곳이 끝날 때마다 뒤 배송지의 도착 예정을 다시 계산하고, 많이 밀리면 고객에게 먼저 알린다 (고객이 전화로 묻지 않게) */
+async function refreshEtas(tx: Tx, done: typeof routeStops.$inferSelect) {
+  if (!done.plannedDepartureAt) return;
+  const delayMs = Math.max(0, now().getTime() - done.plannedDepartureAt.getTime());
+  const threshold = (await getSetting('service_guarantee', tx)).etaRenotifyMinutes * 60_000;
+  const rest = await tx.select().from(routeStops).where(and(eq(routeStops.routeId, done.routeId), eq(routeStops.status, 'PENDING')));
+  for (const st of rest) {
+    if (!st.plannedArrivalAt) continue;
+    const eta = new Date(st.plannedArrivalAt.getTime() + delayMs);
+    const told = st.etaNotifiedAt ?? st.plannedArrivalAt;
+    const tell = st.kind === 'DELIVERY' && Math.abs(eta.getTime() - told.getTime()) >= threshold;
+    await tx.update(routeStops).set({ etaAt: eta, ...(tell ? { etaNotifiedAt: eta } : {}) }).where(eq(routeStops.id, st.id));
+    if (tell) await notify(tx, 'ETA_UPDATED', { shipmentId: st.shipmentId, bookingId: st.bookingId, vars: { message: `오늘 도착 예정이 ${formatSeoulTime(eta)}경으로 바뀌었습니다.` } });
+  }
+}
+
 async function maybeCompleteRoute(tx: Tx, routeId: string) {
   const open = await tx.select({ id: routeStops.id }).from(routeStops).where(and(eq(routeStops.routeId, routeId), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING'])));
   if (!open.length) await tx.update(routes).set({ status: 'COMPLETED', completedAt: now() }).where(eq(routes.id, routeId));
@@ -199,6 +237,8 @@ export const CompleteStopSchema = z.object({
   photoFileIds: z.array(z.string().uuid()).max(10).default([]),
   mockPhoto: z.boolean().default(false),
   installationCompleted: z.boolean().default(false),
+  /** 주문한 상품·수량이 맞는지 받는 사람과 함께 확인 (오배송 방지) */
+  itemsConfirmed: z.literal(true, { message: '상품명과 수량이 맞는지 확인해 주세요.' }),
   notes: z.string().trim().max(500).optional().nullable(),
 });
 
@@ -209,6 +249,7 @@ export async function completeStop(actor: Actor, stopId: string, input: z.infer<
     if (!['ARRIVED', 'INSTALLING'].includes(st.status)) throw new AppError('CONFLICT', '현장 도착 후 완료 처리할 수 있습니다.');
     if (st.kind === 'PICKUP') return completePickupStop(tx, actor, st, route.id, input);
     const photos = [...input.photoFileIds];
+    await assertShipmentPhotos(tx, photos, st.shipmentId);
     if (input.mockPhoto) photos.push((await createMockPhoto(tx, { purpose: 'DELIVERY', shipmentId: st.shipmentId, uploadedBy: actor.userId })).id);
     // 완료 증빙: 사진 1장 이상(실사진 또는 mock 사진) 필수
     if (photos.length === 0) throw new AppError('VALIDATION_ERROR', '배송 완료 사진을 1장 이상 첨부해 주세요.');
@@ -220,6 +261,7 @@ export async function completeStop(actor: Actor, stopId: string, input: z.infer<
       routeStopId: st.id,
       receiverName: input.receiverName,
       receiverConfirmed: true,
+      itemsConfirmed: input.itemsConfirmed,
       photoFileIds: photos,
       installationCompleted: input.installationCompleted,
       deliveredAt: t,
@@ -227,24 +269,42 @@ export async function completeStop(actor: Actor, stopId: string, input: z.infer<
       createdBy: actor.userId,
     });
     await tx.update(inventoryUnits).set({ status: 'DELIVERED' }).where(eq(inventoryUnits.shipmentId, st.shipmentId));
-    if (st.bookingId) await tx.update(bookings).set({ status: 'COMPLETED', updatedAt: t }).where(eq(bookings.id, st.bookingId));
+    if (st.bookingId) {
+      const [b] = await tx.update(bookings).set({ status: 'COMPLETED', updatedAt: t }).where(eq(bookings.id, st.bookingId)).returning();
+      // 고객이 답하지 않은 현장 추가비는 청구하지 않는다
+      await tx.update(extraCharges).set({ status: 'REJECTED', decidedAt: t }).where(and(eq(extraCharges.routeStopId, st.id), eq(extraCharges.status, 'PROPOSED')));
+      await compensateLateArrival(tx, actor, b!, st.actualArrivalAt);
+    }
     await notify(tx, 'DELIVERED', { shipmentId: st.shipmentId });
     const onTime = st.plannedArrivalAt && st.actualArrivalAt ? (st.actualArrivalAt.getTime() - st.plannedArrivalAt.getTime()) / 60000 : null;
     await analytics.track('delivery_completed', { shipmentId: st.shipmentId, userId: actor.userId, properties: { etaErrorMin: onTime } }, tx);
     await audit(tx, actor, 'delivery.complete', 'route_stop', st.id, { photos: photos.length });
+    await refreshEtas(tx, st);
     await maybeCompleteRoute(tx, route.id);
     return { ok: true };
   });
 }
 
+/** 약속 시간대가 끝나고 유예시간을 넘겨 도착하면 배송비 일부를 자동 환불 (비율은 신청 시점 조건, 가정값). 기사 보상은 줄이지 않는다 */
+async function compensateLateArrival(tx: Tx, actor: Actor, b: typeof bookings.$inferSelect, arrivedAt: Date | null) {
+  if (!arrivedAt) return;
+  const g = await guaranteeOf(tx, b);
+  const limit = seoulDateTime(b.deliveryDate, b.windowEnd).getTime() + g.lateGraceMinutes * 60_000;
+  if (arrivedAt.getTime() <= limit) return;
+  const krw = await refundBookingInTx(tx, actor, b.id, Math.round(b.totalKrw * g.lateCompensationRate), '약속 시간대 초과 도착 보상', `late-${b.id}`);
+  if (krw > 0) await notify(tx, 'BOOKING_CHANGED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { message: `약속 시간대를 지나 도착해 배송비 ${krw.toLocaleString('ko-KR')}원을 환불했습니다.` } });
+}
+
 /** 귀로 집하 완료: 출고 담당자 인계 확인 + 사진. 상품은 차량에 실려 거점으로 이동하며, 거점 도착/검수는 기존 입고 흐름으로 처리 */
 async function completePickupStop(tx: Tx, actor: Actor, st: typeof routeStops.$inferSelect, routeId: string, input: z.infer<typeof CompleteStopSchema>) {
   const photos = [...input.photoFileIds];
+    await assertShipmentPhotos(tx, photos, st.shipmentId);
   if (input.mockPhoto) photos.push((await createMockPhoto(tx, { purpose: 'DELIVERY', shipmentId: st.shipmentId, uploadedBy: actor.userId })).id);
   if (photos.length === 0) throw new AppError('VALIDATION_ERROR', '집하 사진을 1장 이상 첨부해 주세요.');
   const t = now();
   await tx.update(routeStops).set({ status: 'COMPLETED', completedAt: t }).where(eq(routeStops.id, st.id));
   await tx.update(inboundPickups).set({ status: 'PICKED_UP', pickedUpAt: t, updatedAt: t }).where(eq(inboundPickups.id, st.pickupId!));
+  await addDriverPay(tx, { kind: 'PICKUP', refId: st.pickupId!, routeId, amountKrw: (await getSetting('service_guarantee', tx)).pickupPayKrw });
   await audit(tx, actor, 'pickup.complete', 'route_stop', st.id, { photos: photos.length, handedOverBy: input.receiverName });
   await maybeCompleteRoute(tx, routeId);
   return { ok: true };
@@ -275,6 +335,17 @@ export const FAIL_REASON_LABELS: Record<FailReason, string> = {
   OTHER: '기타',
 };
 
+/** 고객 쪽 사정으로 보는 실패 사유. 그 외는 회사 책임으로 보고 전액 환불한다 */
+const CUSTOMER_FAULT: FailReason[] = ['CUSTOMER_ABSENT', 'CUSTOMER_REFUSED'];
+/** 현장에 도착해야만 판단할 수 있는 사유. 도착 기록 없이 실패 처리할 수 없다 (가지 않고 부재 처리하는 것을 막음) */
+const NEEDS_ARRIVAL: FailReason[] = ['CUSTOMER_ABSENT', 'CUSTOMER_REFUSED', 'ACCESS_PROBLEM', 'INSTALLATION_IMPOSSIBLE'];
+
+/**
+ * 배송 실패.
+ * - 고객: 배송비 환불 (고객 사정이면 신청 시점 정책의 공제액만 제외, 기본 0원)
+ * - 기사: 도착까지 했으면 확정 보상액의 일부를 헛걸음 보상으로 지급 (비율 가정값). 상품 파손은 책임 확인 후 클레임에서 결정
+ * - 상품 파손이면 재고를 파손으로 바꾸고 클레임을 자동 접수
+ */
 export async function failStop(actor: Actor, stopId: string, input: z.infer<typeof FailStopSchema>) {
   return getDb().transaction(async (tx) => {
     const { st, route } = await loadStopForActor(tx, stopId, actor);
@@ -285,20 +356,46 @@ export async function failStop(actor: Actor, stopId: string, input: z.infer<type
       const note = `${FAIL_REASON_LABELS[input.reason]} ${input.note ?? ''}`.trim();
       await tx.update(routeStops).set({ status: 'FAILED', failReason: input.reason, failNote: input.note ?? null, completedAt: now() }).where(eq(routeStops.id, st.id));
       await tx.update(inboundPickups).set({ status: 'FAILED', failNote: note, updatedAt: now() }).where(eq(inboundPickups.id, st.pickupId!));
+      if (st.status === 'ARRIVED') await addDriverPay(tx, { kind: 'WASTED_TRIP', refId: st.pickupId!, routeId: route.id, amountKrw: (await getSetting('service_guarantee', tx)).pickupWastedPayKrw });
       await audit(tx, actor, 'pickup.fail', 'route_stop', st.id, { reason: input.reason });
       await maybeCompleteRoute(tx, route.id);
       return { ok: true };
     }
     const [s] = await tx.select({ status: shipments.status }).from(shipments).where(eq(shipments.id, st.shipmentId));
     if (s?.status === 'ALLOCATED') throw new AppError('CONFLICT', '배송 출발 후 실패 처리할 수 있습니다.');
+    const arrived = st.status !== 'PENDING';
+    if (!arrived && NEEDS_ARRIVAL.includes(input.reason)) throw new AppError('CONFLICT', '현장 도착을 먼저 기록한 뒤 이 사유로 실패 처리할 수 있습니다.');
+    const [b] = st.bookingId ? await tx.select().from(bookings).where(eq(bookings.id, st.bookingId)) : [];
+    const cfg = await getSetting('service_guarantee', tx);
+    if (input.reason === 'CUSTOMER_ABSENT' && b) {
+      // 약속 시간대가 시작된 뒤 최소 대기 시간을 채워야 부재로 처리한다
+      const from = b.deliveryDate === seoulDate() ? Math.max(st.actualArrivalAt!.getTime(), seoulDateTime(b.deliveryDate, b.windowStart).getTime()) : st.actualArrivalAt!.getTime();
+      const until = new Date(from + cfg.absentWaitMinutes * 60_000);
+      if (now() < until) throw new AppError('CONFLICT', `고객 부재는 ${formatSeoulTime(until)} 이후에 처리할 수 있습니다. 그 전에 전화로 확인해 주세요.`);
+    }
+    const damaged = input.reason === 'ITEM_DAMAGED';
     await transitionShipment(tx, st.shipmentId, 'DELIVERY_FAILED', actor, { reason: FAIL_REASON_LABELS[input.reason], metadata: { failReason: input.reason } });
     await tx.update(routeStops).set({ status: 'FAILED', failReason: input.reason, failNote: input.note ?? null, completedAt: now() }).where(eq(routeStops.id, st.id));
-    if (st.bookingId) await tx.update(bookings).set({ status: 'FAILED', updatedAt: now() }).where(eq(bookings.id, st.bookingId));
-    await tx.update(inventoryUnits).set({ status: 'IN_STOCK', releasedAt: null }).where(eq(inventoryUnits.shipmentId, st.shipmentId));
+    let refund = 0;
+    if (b) {
+      await tx.update(bookings).set({ status: 'FAILED', updatedAt: now() }).where(eq(bookings.id, b.id));
+      await tx.update(extraCharges).set({ status: 'REJECTED', decidedAt: now() }).where(and(eq(extraCharges.routeStopId, st.id), eq(extraCharges.status, 'PROPOSED')));
+      const g = await guaranteeOf(tx, b);
+      const fee = CUSTOMER_FAULT.includes(input.reason) ? Math.min(g.failedDeliveryFeeKrw, b.totalKrw) : 0;
+      refund = await refundBookingInTx(tx, actor, b.id, b.totalKrw - fee, `배송 실패: ${FAIL_REASON_LABELS[input.reason]}`, `fail-${b.id}`, { includeExtras: true });
+      await cancelPayoutForBooking(tx, b.id);
+      if (arrived && !damaged) await addDriverPay(tx, { kind: 'WASTED_TRIP', refId: b.id, bookingId: b.id, routeId: route.id, amountKrw: Math.round((b.driverPayKrw ?? 0) * cfg.wastedTripPayRate) });
+    }
+    if (damaged) {
+      await tx.insert(claims).values({ code: shortCode('CL'), shipmentId: st.shipmentId, claimType: 'DAMAGE', damageStage: 'DELIVERY', description: `배송 중 파손 (기사 보고): ${input.note ?? ''}`, status: 'CARRIER_REVIEW', dueAt: await claimDueAt(tx), createdByUserId: actor.userId, createdByRole: actor.role });
+      await notify(tx, 'CLAIM_UPDATED', { shipmentId: st.shipmentId, recipient: 'MERCHANT', vars: { status: '배송 중 파손 접수' } });
+    }
+    await tx.update(inventoryUnits).set({ status: damaged ? 'DAMAGED' : 'IN_STOCK', releasedAt: null }).where(eq(inventoryUnits.shipmentId, st.shipmentId));
     await tx.insert(shipmentExceptions).values({ shipmentId: st.shipmentId, type: FAIL_TO_EXCEPTION[input.reason], severity: 'HIGH', note: `배송 실패: ${FAIL_REASON_LABELS[input.reason]} ${input.note ?? ''}`, createdBy: actor.userId });
-    await notify(tx, 'DELIVERY_FAILED', { shipmentId: st.shipmentId, vars: { reason: FAIL_REASON_LABELS[input.reason] } });
+    await notify(tx, 'DELIVERY_FAILED', { shipmentId: st.shipmentId, vars: { reason: FAIL_REASON_LABELS[input.reason], refund: refund > 0 ? `배송비 ${refund.toLocaleString('ko-KR')}원을 환불했습니다.` : '' } });
     await analytics.track('delivery_failed', { shipmentId: st.shipmentId, userId: actor.userId, properties: { reason: input.reason } }, tx);
-    await audit(tx, actor, 'delivery.fail', 'route_stop', st.id, { reason: input.reason });
+    await audit(tx, actor, 'delivery.fail', 'route_stop', st.id, { reason: input.reason, arrived, refundKrw: refund });
+    await refreshEtas(tx, st);
     await maybeCompleteRoute(tx, route.id);
     return { ok: true };
   });

@@ -40,7 +40,9 @@ test('공개 배송 일정: 로그인 없이 구 선택 + 희망 수령일 확�
   await page.getByRole('link', { name: '배송 가능 일정 보기' }).click();
   await page.selectOption('#district', '해운대구');
   await page.fill('#want', '2099-01-01');
-  await page.getByRole('button', { name: '일정 보기' }).click();
+  await page.selectOption('#item', 'sofa');
+  await page.getByRole('button', { name: '일정·배송비 보기' }).click();
+  await expect(page.getByTestId('public-estimate')).toContainText('단순 변심 반품비');
   await expect(page.getByTestId('public-calendar')).toContainText('해운대구');
   await expect(page.getByTestId('desired-result')).toContainText('열려 있습니다');
   // 가로 스크롤 없이 모바일 폭에 맞는다

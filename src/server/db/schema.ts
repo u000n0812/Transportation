@@ -102,6 +102,8 @@ export const claimTypeEnum = pgEnum('claim_type', [
   'NOT_INSTALLED',
   'BAD_INSTALLATION',
   'OTHER',
+  'QUALITY_DEFECT',
+  'NOT_RECEIVED',
 ]);
 export const claimStatusEnum = pgEnum('claim_status', ['OPEN', 'INVESTIGATING', 'MERCHANT_REVIEW', 'CARRIER_REVIEW', 'RESOLVED', 'REJECTED']);
 export const damageStageEnum = pgEnum('damage_stage', ['INBOUND', 'WAREHOUSE', 'LOADING', 'DELIVERY', 'INSTALLATION', 'UNKNOWN']);
@@ -336,6 +338,15 @@ export type SiteConditions = {
   wallMount: boolean;
   accessRestrictedHours?: string | null;
   notes?: string | null;
+};
+
+/** 고객이 신청할 때 본 취소·반품·보상 조건 */
+export type PolicySnapshot = {
+  cancelStages: Record<string, { allowed: boolean; feeKrw: number }>;
+  returns: { changeOfMindDays: number; defectDays: number; changeOfMindFeeKrw: number };
+  failedDeliveryFeeKrw: number;
+  lateGraceMinutes: number;
+  lateCompensationRate: number;
 };
 
 export const shipments = pgTable(
@@ -610,6 +621,8 @@ export const bookings = pgTable(
     feePolicyId: uuid('fee_policy_id'),
     driverFeeRate: doublePrecision('driver_fee_rate'),
     driverPayKrw: integer('driver_pay_krw'),
+    /** 신청 시점의 취소·반품·보상 조건 (이후 설정이 바뀌어도 이 조건을 적용) */
+    policySnapshot: jsonb('policy_snapshot').$type<PolicySnapshot>(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -629,6 +642,8 @@ export const payments = pgTable(
     bookingId: uuid('booking_id')
       .notNull()
       .references(() => bookings.id),
+    /** BOOKING(예약 배송비) | EXTRA(고객이 승인한 현장 추가비) */
+    purpose: text('purpose').notNull().default('BOOKING'),
     provider: text('provider').notNull(),
     providerPaymentId: text('provider_payment_id'),
     amountKrw: integer('amount_krw').notNull(),
@@ -783,6 +798,11 @@ export const routeStops = pgTable(
     failReason: failReasonEnum('fail_reason'),
     failNote: text('fail_note'),
     feasibilityWarning: text('feasibility_warning'),
+    /** 앞선 배송의 실제 진행으로 다시 계산한 도착 예정 (없으면 planned_arrival_at) */
+    etaAt: ts('eta_at'),
+    /** 고객에게 마지막으로 알린 도착 예정 / 시간대 초과 안내 시각 */
+    etaNotifiedAt: ts('eta_notified_at'),
+    lateFlaggedAt: ts('late_flagged_at'),
   },
   (t) => [
     index('route_stops_route_seq_idx').on(t.routeId, t.sequence),
@@ -801,6 +821,8 @@ export const proofsOfDelivery = pgTable('proofs_of_delivery', {
   routeStopId: uuid('route_stop_id').references(() => routeStops.id),
   receiverName: text('receiver_name').notNull(),
   receiverConfirmed: boolean('receiver_confirmed').notNull(),
+  /** 고객과 함께 상품명·수량이 주문과 같은지 확인 */
+  itemsConfirmed: boolean('items_confirmed').notNull().default(false),
   photoFileIds: jsonb('photo_file_ids').$type<string[]>().notNull().default([]),
   installationCompleted: boolean('installation_completed').notNull().default(false),
   deliveredAt: ts('delivered_at').notNull(),
@@ -825,6 +847,15 @@ export const claims = pgTable(
     createdByUserId: uuid('created_by_user_id'),
     createdByRole: text('created_by_role').notNull(),
     resolutionNote: text('resolution_note'),
+    /** 처리 기한 (설정 support_sla). 넘기면 운영 예외로 올린다 */
+    dueAt: ts('due_at'),
+    /** 책임 주체: MERCHANT | CARRIER | CUSTOMER | UNKNOWN */
+    responsibility: text('responsibility'),
+    /** 처리 결과: NONE | DELIVERY_FEE_REFUND | COMPENSATION | REPAIR | EXCHANGE | RETURN */
+    remedy: text('remedy'),
+    compensationKrw: integer('compensation_krw').notNull().default(0),
+    merchantResponse: text('merchant_response'),
+    merchantRespondedAt: ts('merchant_responded_at'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -1056,12 +1087,12 @@ export const driverPayouts = pgTable(
   'driver_payouts',
   {
     id: id(),
-    bookingId: uuid('booking_id')
-      .notNull()
-      .references(() => bookings.id),
-    paymentId: uuid('payment_id')
-      .notNull()
-      .references(() => payments.id),
+    /** DELIVERY | PICKUP(귀로 집하) | WASTED_TRIP(헛걸음) | LATE_CANCEL(직전 취소) | EXTRA(고객이 승인한 현장 추가 작업) */
+    kind: text('kind').notNull().default('DELIVERY'),
+    /** kind 별 근거 id (예약 / 집하 / 현장 추가비). 같은 근거로 두 번 지급하지 않는다 */
+    refId: uuid('ref_id').notNull(),
+    bookingId: uuid('booking_id').references(() => bookings.id),
+    paymentId: uuid('payment_id').references(() => payments.id),
     routeId: uuid('route_id')
       .notNull()
       .references(() => routes.id),
@@ -1080,7 +1111,7 @@ export const driverPayouts = pgTable(
     paidAt: ts('paid_at'),
     createdAt: createdAt(),
   },
-  (t) => [uniqueIndex('driver_payouts_booking_uq').on(t.bookingId), index('driver_payouts_due_idx').on(t.status, t.payoutAt)],
+  (t) => [uniqueIndex('driver_payouts_ref_uq').on(t.kind, t.refId), index('driver_payouts_booking_idx').on(t.bookingId), index('driver_payouts_due_idx').on(t.status, t.payoutAt)],
 );
 
 /**
@@ -1140,6 +1171,99 @@ export const feePolicies = pgTable(
     createdAt: createdAt(),
   },
   (t) => [index('fee_policies_effective_idx').on(t.effectiveFrom)],
+);
+
+/**
+ * 현장 추가 비용 제안. 기사는 가격표에 있는 "현장 변동 가능" 항목과 수량만 고를 수 있고 금액은 서버가 계산한다.
+ * 고객이 화면에서 승인하기 전에는 청구되지 않는다. PROPOSED → APPROVED | REJECTED
+ */
+export const extraCharges = pgTable(
+  'extra_charges',
+  {
+    id: id(),
+    bookingId: uuid('booking_id')
+      .notNull()
+      .references(() => bookings.id),
+    routeStopId: uuid('route_stop_id')
+      .notNull()
+      .references(() => routeStops.id),
+    ruleCode: text('rule_code').notNull(),
+    label: text('label').notNull(),
+    quantity: integer('quantity').notNull(),
+    amountKrw: integer('amount_krw').notNull(),
+    reason: text('reason').notNull(),
+    status: text('status').notNull().default('PROPOSED'),
+    paymentId: uuid('payment_id').references(() => payments.id),
+    createdBy: uuid('created_by'),
+    decidedAt: ts('decided_at'),
+    createdAt: createdAt(),
+  },
+  (t) => [index('extra_charges_booking_idx').on(t.bookingId), uniqueIndex('extra_charges_open_uq').on(t.routeStopId, t.ruleCode).where(sql`${t.status} IN ('PROPOSED','APPROVED')`)],
+);
+
+/** 고객 반품 요청. 비용 부담 주체와 금액은 요청 화면에서 먼저 보여준 값을 그대로 저장한다 */
+export const returnRequests = pgTable(
+  'return_requests',
+  {
+    id: id(),
+    code: text('code').notNull().unique(),
+    shipmentId: uuid('shipment_id')
+      .notNull()
+      .references(() => shipments.id),
+    bookingId: uuid('booking_id').references(() => bookings.id),
+    /** CHANGE_OF_MIND | DEFECT | WRONG_ITEM | DAMAGED */
+    reason: text('reason').notNull(),
+    description: text('description'),
+    /** CUSTOMER | SELLER_OR_CARRIER */
+    costBearer: text('cost_bearer').notNull(),
+    customerFeeKrw: integer('customer_fee_krw').notNull(),
+    desiredPickupDate: date('desired_pickup_date', { mode: 'string' }),
+    /** REQUESTED | COMPLETED | REJECTED */
+    status: text('status').notNull().default('REQUESTED'),
+    refundedDeliveryKrw: integer('refunded_delivery_krw').notNull().default(0),
+    createdByRole: text('created_by_role').notNull(),
+    createdAt: createdAt(),
+    completedAt: ts('completed_at'),
+  },
+  (t) => [uniqueIndex('return_requests_open_uq').on(t.shipmentId).where(sql`${t.status} = 'REQUESTED'`)],
+);
+
+/** 문의 (고객·기사·판매사 → 운영팀). 답변 기한을 넘기면 운영 예외로 올린다 */
+export const supportTickets = pgTable(
+  'support_tickets',
+  {
+    id: id(),
+    code: text('code').notNull().unique(),
+    shipmentId: uuid('shipment_id').references(() => shipments.id),
+    merchantId: uuid('merchant_id').references(() => merchants.id),
+    driverId: uuid('driver_id').references(() => drivers.id),
+    /** CUSTOMER | DRIVER | MERCHANT */
+    requester: text('requester').notNull(),
+    category: text('category').notNull(),
+    /** OPEN(답변 대기) | ANSWERED | CLOSED */
+    status: text('status').notNull().default('OPEN'),
+    dueAt: ts('due_at').notNull(),
+    firstRespondedAt: ts('first_responded_at'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('support_tickets_status_idx').on(t.status, t.dueAt), index('support_tickets_shipment_idx').on(t.shipmentId)],
+);
+
+export const supportMessages = pgTable(
+  'support_messages',
+  {
+    id: id(),
+    ticketId: uuid('ticket_id')
+      .notNull()
+      .references(() => supportTickets.id, { onDelete: 'cascade' }),
+    /** CUSTOMER | DRIVER | MERCHANT | STAFF */
+    author: text('author').notNull(),
+    authorUserId: uuid('author_user_id'),
+    body: text('body').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [index('support_messages_ticket_idx').on(t.ticketId, t.createdAt)],
 );
 
 export type ShipmentStatus = (typeof shipmentStatusEnum.enumValues)[number];

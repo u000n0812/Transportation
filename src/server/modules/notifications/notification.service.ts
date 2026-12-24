@@ -21,6 +21,9 @@ export const NOTIFICATION_EVENTS = [
   'DRIVER_CONFIRMED',
   'PAYMENT_EXPIRED',
   'DRIVER_CHANGED',
+  'RETURN_UPDATED',
+  'SUPPORT_REPLIED',
+  'EXTRA_CHARGE',
 ] as const;
 export type NotificationEvent = (typeof NOTIFICATION_EVENTS)[number];
 export type Channel = 'SMS' | 'KAKAO' | 'PUSH' | 'EMAIL';
@@ -63,11 +66,14 @@ const TEMPLATES: Record<NotificationEvent, (v: Record<string, unknown>) => strin
   OUT_FOR_DELIVERY: (v) => `[BigSlot] ${v.code} 배송 출발. 예상 도착 ${v.eta ?? '-'}`,
   ETA_UPDATED: (v) => `[BigSlot] ${v.code} 도착 예정 시간이 변경되었습니다: ${v.eta ?? v.message ?? '-'}`,
   DELIVERED: (v) => `[BigSlot] ${v.code} 배송이 완료되었습니다. 문제가 있으면 접수해 주세요.`,
-  DELIVERY_FAILED: (v) => `[BigSlot] ${v.code} 배송에 실패했습니다(${v.reason ?? ''}). 재배송 일정을 안내드리겠습니다.`,
+  DELIVERY_FAILED: (v) => `[BigSlot] ${v.code} 배송하지 못했습니다(${v.reason ?? ''}). ${v.refund ?? ''} 거점에 다시 입고되면 새 날짜를 고르실 수 있습니다.`,
   CLAIM_UPDATED: (v) => `[BigSlot] ${v.code} 클레임 상태: ${v.status}`,
-  INBOUND_DAMAGED: (v) => `[BigSlot] ${v.code} 입고 검수 중 파손이 확인되었습니다. 확인 부탁드립니다.`,
+  INBOUND_DAMAGED: (v) => `[BigSlot] ${v.code} 입고 검수 중 ${v.problem ?? '파손'}이(가) 확인되었습니다. 확인 부탁드립니다.`,
   DRIVER_CONFIRMED: (v) => `[BigSlot] ${v.code} 기사·차량이 확정되었습니다 (${v.date} ${v.window}). ${v.due} 까지 결제하시면 이 일정으로 확정됩니다.`,
   DRIVER_CHANGED: (v) => `[BigSlot] ${v.code} 담당 기사가 변경되었습니다. 받으시는 날짜·시간(${v.date} ${v.window})은 그대로입니다.`,
+  RETURN_UPDATED: (v) => `[BigSlot] ${v.code} 반품 안내: ${v.message ?? ''}`,
+  SUPPORT_REPLIED: (v) => `[BigSlot] ${v.code} 문의(${v.ticket})에 답변이 등록되었습니다. 예약 링크에서 확인해 주세요.`,
+  EXTRA_CHARGE: (v) => `[BigSlot] ${v.code} 현장 추가 작업 확인 요청: ${v.label} ${v.amount}원. 승인하지 않으면 청구되지 않습니다.`,
   PAYMENT_EXPIRED: (v) => `[BigSlot] ${v.code} 결제 기한이 지나 예약 신청이 취소되었습니다. 다시 날짜를 선택해 주세요.`,
 };
 

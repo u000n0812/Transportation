@@ -1,6 +1,6 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { getDb } from '../../db/client';
-import { addresses, customers, privacyRequests, retentionPolicies, shipments, users } from '../../db/schema';
+import { addresses, customers, privacyRequests, retentionPolicies, shipments, supportMessages, supportTickets, users } from '../../db/schema';
 import { AppError, notFound } from '../../lib/errors';
 import { now } from '../../lib/clock';
 import { audit, type Actor } from '../audit/audit.service';
@@ -63,5 +63,8 @@ export async function anonymizeCustomer(tx: TxLike, customerId: string) {
     .update(addresses)
     .set({ detailEnc: null, entranceInfoEnc: null, recipientName: null, recipientPhoneEnc: null, postalCode: null })
     .where(eq(addresses.customerId, customerId));
+  // 문의 본문에는 고객이 직접 쓴 연락처·주소가 들어 있을 수 있다
+  const own = tx.select({ id: supportTickets.id }).from(supportTickets).innerJoin(shipments, eq(shipments.id, supportTickets.shipmentId)).where(eq(shipments.customerId, customerId));
+  await tx.update(supportMessages).set({ body: '(개인정보 삭제 요청으로 지움)' }).where(inArray(supportMessages.ticketId, own));
   await tx.update(users).set({ active: false }).where(and(eq(users.customerId, customerId)));
 }

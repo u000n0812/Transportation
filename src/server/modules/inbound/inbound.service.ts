@@ -11,7 +11,8 @@ import { getEarliestBookableDate, isBookingImpacted, type Bookability } from '..
 import { advanceAfterStored, getActiveBooking } from '../booking/booking.service';
 import { lockShipment, transitionShipment } from '../shipments/transition.service';
 import { notify } from '../notifications/notification.service';
-import { createMockPhoto } from '../storage/storage.service';
+import { claimDueAt } from '../guarantee/guarantee';
+import { assertShipmentPhotos, createMockPhoto } from '../storage/storage.service';
 
 export const EtaUpdateSchema = z.object({
   eta: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -98,18 +99,21 @@ export async function markArrived(actor: Actor, shipmentId: string) {
 }
 
 export const InspectSchema = z.object({
-  result: z.enum(['OK', 'DAMAGED']),
+  /** OK = 파손 없음 + 주문한 모델·수량과 일치, MISMATCH = 다른 상품·수량이 입고됨 */
+  result: z.enum(['OK', 'DAMAGED', 'MISMATCH']),
   notes: z.string().trim().max(500).optional().nullable(),
   photoFileIds: z.array(z.string().uuid()).max(10).default([]),
   mockPhoto: z.boolean().default(false),
   locationCode: z.string().trim().max(20).optional().nullable(),
 });
 
-/** 입고 검수: OK → STORED → 예약 가능 / DAMAGED → 클레임 자동 생성 + 판매사 통보 */
+/** 입고 검수: OK → STORED → 예약 가능 / DAMAGED·MISMATCH → 클레임 자동 생성 + 판매사 통보 (고객에게 출고되지 않음). 사진 1장 이상 필수 */
 export async function inspectShipment(actor: Actor, shipmentId: string, input: z.infer<typeof InspectSchema>) {
   return getDb().transaction(async (tx) => {
     const photos = [...input.photoFileIds];
+    await assertShipmentPhotos(tx, photos, shipmentId);
     if (input.mockPhoto) photos.push((await createMockPhoto(tx, { purpose: 'INBOUND_INSPECTION', shipmentId, uploadedBy: actor.userId })).id);
+    if (!photos.length) throw new AppError('VALIDATION_ERROR', '검수 사진을 1장 이상 첨부해 주세요. 파손 발생 시점을 가리는 근거가 됩니다.');
     await tx.insert(inspections).values({ shipmentId, result: input.result, notes: input.notes ?? null, photoFileIds: photos, inspectorUserId: actor.userId });
     if (input.result === 'OK') {
       await transitionShipment(tx, shipmentId, 'INSPECTED_OK', actor, { reason: '입고 검수 정상' });
@@ -117,13 +121,16 @@ export async function inspectShipment(actor: Actor, shipmentId: string, input: z
       await tx.update(inventoryUnits).set({ locationCode: input.locationCode ?? 'A-01' }).where(eq(inventoryUnits.shipmentId, shipmentId));
       await advanceAfterStored(tx, shipmentId);
     } else {
-      await transitionShipment(tx, shipmentId, 'INSPECTED_DAMAGED', actor, { reason: input.notes ?? '입고 검수 파손' });
+      const mismatch = input.result === 'MISMATCH';
+      const problem = mismatch ? '주문과 다른 상품·수량' : '파손';
+      await transitionShipment(tx, shipmentId, 'INSPECTED_DAMAGED', actor, { reason: input.notes ?? `입고 검수: ${problem}` });
       await tx.update(inventoryUnits).set({ status: 'DAMAGED' }).where(eq(inventoryUnits.shipmentId, shipmentId));
-      await tx.insert(claims).values({ code: shortCode('CL'), shipmentId, claimType: 'DAMAGE', damageStage: 'INBOUND', description: `입고 검수 파손: ${input.notes ?? ''}`, status: 'MERCHANT_REVIEW', createdByUserId: actor.userId, createdByRole: actor.role });
+      await tx.insert(claims).values({ code: shortCode('CL'), shipmentId, claimType: mismatch ? 'WRONG_ITEM' : 'DAMAGE', damageStage: 'INBOUND', description: `입고 검수 ${problem}: ${input.notes ?? ''}`, status: 'MERCHANT_REVIEW', dueAt: await claimDueAt(tx), createdByUserId: actor.userId, createdByRole: actor.role });
       await tx.insert(shipmentExceptions).values({ shipmentId, type: 'DAMAGED_AFTER_INBOUND', severity: 'HIGH', note: input.notes ?? null, createdBy: actor.userId });
       const active = await getActiveBooking(tx, shipmentId);
       if (active) await tx.update(bookings).set({ needsReschedule: true }).where(eq(bookings.id, active.id));
-      await notify(tx, 'INBOUND_DAMAGED', { shipmentId, recipient: 'MERCHANT' });
+      await notify(tx, 'INBOUND_DAMAGED', { shipmentId, recipient: 'MERCHANT', vars: { problem } });
+      await notify(tx, 'ETA_UPDATED', { shipmentId, vars: { message: `입고 검수에서 ${problem}이(가) 확인되어 판매처에 교환을 요청했습니다. 처리되면 다시 안내드립니다.` } });
     }
     return { ok: true };
   });

@@ -1,6 +1,7 @@
 import { gte, sql } from 'drizzle-orm';
 import { getDb } from '@/server/db/client';
 import { driverPayouts } from '@/server/db/schema';
+import { driverIncomeDistribution } from '@/server/modules/payouts/payout.service';
 import { getFeePolicyAt, upcomingFeePolicies } from '@/server/modules/payouts/fee-policy';
 import { getSetting } from '@/server/modules/settings/settings.service';
 import { formatSeoul, now } from '@/server/lib/clock';
@@ -21,6 +22,7 @@ export default async function FeesPage() {
     .select({ n: sql<number>`count(*)::int`, gross: sql<number>`coalesce(sum(${driverPayouts.grossKrw}),0)::int`, fee: sql<number>`coalesce(sum(${driverPayouts.feeKrw}),0)::int`, pay: sql<number>`coalesce(sum(${driverPayouts.amountKrw}),0)::int` })
     .from(driverPayouts)
     .where(gte(driverPayouts.createdAt, since));
+  const dist = await driverIncomeDistribution();
   return (
     <>
       <PageHeader title="기사 수수료·보상 정책" subtitle="변경은 사전 고지 후 적용되고, 이미 확정된 운행에는 소급하지 않습니다." />
@@ -40,6 +42,30 @@ export default async function FeesPage() {
         <p>
           최저 보상 건당 {krw(cur.minPayPerJobKrw)} · 시간당 {krw(cur.minPayPerHourKrw)} · 상한 {pct(cfg.maxFeeRate)} · 고지 기간 {cfg.noticeDays}일
         </p>
+      </section>
+      <section className="card mb-4 text-sm" data-testid="income-distribution">
+        <h2 className="font-semibold">최근 30일 기사별 일감·보상</h2>
+        <p className="text-xs text-slate-500">일감이 일부 기사에게 몰리는지 확인하는 표입니다. 시장 전체의 쏠림은 여기서 알 수 없습니다.</p>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>기사</th>
+              <th className="text-right">배송·집하</th>
+              <th className="text-right">비중</th>
+              <th className="text-right">보상</th>
+            </tr>
+          </thead>
+          <tbody>
+            {dist.map((d) => (
+              <tr key={d.driverId}>
+                <td>{d.name}</td>
+                <td className="text-right">{d.jobs}건</td>
+                <td className="text-right">{pct(d.share)}</td>
+                <td className="text-right">{krw(d.payKrw)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </section>
       <section className="card mb-4 space-y-2 text-sm">
         <h2 className="font-semibold">예정된 변경</h2>

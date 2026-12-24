@@ -2,7 +2,8 @@ import Link from 'next/link';
 import { requirePageUser } from '@/server/auth/page';
 import { getDriverRoutes } from '@/server/modules/driver/driver.service';
 import { addDays, formatSeoulTime, seoulDate } from '@/server/lib/clock';
-import { ActionButton } from '@/components/ActionButton';
+import { LoadingChecklist } from '@/components/driver/LoadingChecklist';
+import { extraChargeOptions } from '@/server/modules/extras/extra-charge.service';
 import { Badge, Empty, PageHeader } from '@/components/ui';
 import { StopCard } from '@/components/driver/StopCard';
 import type { SiteConditions } from '@/server/db/schema';
@@ -26,6 +27,7 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
   const today = seoulDate();
   const date = sp.date && /^\d{4}-\d{2}-\d{2}$/.test(sp.date) ? sp.date : today;
   const routes = await getDriverRoutes(actor, date);
+  const extraOptions = await extraChargeOptions();
   return (
     <>
       <PageHeader title={date === today ? '오늘 배송' : `${date} 배송`} subtitle={date} />
@@ -57,7 +59,7 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
               </p>
               {r.status === 'PLANNED' && r.stops.length > 0 && (
                 <div className="mt-2">
-                  <ActionButton endpoint={`/api/driver/routes/${r.id}/start`} label="상차 완료 · 배송 시작" className="btn-primary w-full" confirm="상차를 마치고 배송을 시작할까요? 시작 후에는 자동 재배치되지 않습니다." />
+                  <LoadingChecklist routeId={r.id} items={r.stops.filter((x) => x.toLoad).map((x) => ({ shipmentId: x.shipmentId, code: x.shipmentCode, items: x.items }))} />
                 </div>
               )}
             </div>
@@ -65,6 +67,7 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
               {r.stops.map((s) => (
                 <StopCard
                   key={s.id}
+                  extraOptions={extraOptions}
                   routeStarted={r.status === 'IN_PROGRESS'}
                   requiresInstall={s.kind === 'DELIVERY' && Boolean(s.site?.installationRequested)}
                   stop={{
@@ -85,6 +88,7 @@ export default async function DriverHome({ searchParams }: { searchParams: Promi
                     window: s.window,
                     plannedArrival: formatSeoulTime(s.plannedArrivalAt),
                     failReason: s.failReason,
+                    extraCharges: s.extraCharges,
                   }}
                 />
               ))}

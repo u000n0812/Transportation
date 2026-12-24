@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { requirePageUser } from '@/server/auth/page';
+import { PAYOUT_KIND_LABELS } from '@/server/modules/payouts/payout.service';
 import { getTripBoard } from '@/server/modules/trips/trip.service';
 import { addDays, formatSeoul, formatSeoulTime, seoulDate } from '@/server/lib/clock';
 import { Badge, Empty, PageHeader } from '@/components/ui';
@@ -155,7 +156,7 @@ export default async function DriverBoard({ searchParams }: { searchParams: Prom
 
       <section className="card mt-3 space-y-2" data-testid="payouts">
         <h2 className="font-semibold">정산</h2>
-        <p className="text-xs text-slate-500">고객 결제대금은 배송일 {board.payoutTime} 에 지급됩니다 (배송 완료 확인 시). 모의 지급 — 실제 송금 없음.</p>
+        <p className="text-xs text-slate-500">고객 결제대금은 배송일 {board.payoutTime} 에 지급됩니다 (배송 완료 확인 시). 도착했는데 배송하지 못한 헛걸음, 배송일 직전 취소, 귀로 집하도 정해진 금액을 지급합니다 (금액은 가정값). 모의 지급 — 실제 송금 없음.</p>
         {board.payouts.length === 0 ? (
           <p className="text-sm text-slate-500">정산 내역이 없습니다.</p>
         ) : (
@@ -163,7 +164,7 @@ export default async function DriverBoard({ searchParams }: { searchParams: Prom
             {board.payouts.map((p) => (
               <li key={p.id} className="flex flex-wrap justify-between gap-1">
                 <span>
-                  {p.date} · {p.bookingCode}
+                  {p.date} · {PAYOUT_KIND_LABELS[p.kind] ?? p.kind} {p.bookingCode}
                 </span>
                 <span>
                   {krw(p.amountKrw)}

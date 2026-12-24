@@ -1,7 +1,8 @@
 import Link from 'next/link';
 import { requirePageUser } from '@/server/auth/page';
 import { merchantClaims } from '@/server/modules/merchants/merchant.service';
-import { CLAIM_TYPE_LABELS } from '@/server/modules/claims/claim.service';
+import { ClaimResponseForm } from '@/components/merchant/ClaimResponseForm';
+import { CLAIM_STATUS_LABELS, CLAIM_TYPE_LABELS } from '@/server/modules/claims/claim.service';
 import { Badge, Empty, PageHeader } from '@/components/ui';
 import { formatSeoul } from '@/server/lib/clock';
 
@@ -10,43 +11,31 @@ export default async function MerchantClaimsPage() {
   const rows = await merchantClaims(user.merchantId!);
   return (
     <>
-      <PageHeader title="클레임" subtitle="입고 검수 파손은 판매사 확인(MERCHANT_REVIEW) 상태로 자동 접수됩니다." />
+      <PageHeader title="클레임" subtitle="입고 검수에서 파손·다른 상품이 나오면 자동 접수됩니다. 답변은 고객에게 그대로 보입니다." />
       {rows.length === 0 ? (
         <Empty>클레임이 없습니다.</Empty>
       ) : (
-        <div className="card overflow-x-auto">
-          <table className="table">
-            <thead>
-              <tr>
-                <th>클레임</th>
-                <th>배송번호</th>
-                <th>유형</th>
-                <th>발생 단계</th>
-                <th>상태</th>
-                <th>내용</th>
-                <th>접수일</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map(({ claim: c, shipmentCode }) => (
-                <tr key={c.id}>
-                  <td className="font-mono">{c.code}</td>
-                  <td>
-                    <Link className="text-brand-700" href={`/merchant/shipments/${c.shipmentId}`}>
-                      {shipmentCode}
-                    </Link>
-                  </td>
-                  <td>{CLAIM_TYPE_LABELS[c.claimType]}</td>
-                  <td>{c.damageStage}</td>
-                  <td>
-                    <Badge tone={c.status === 'RESOLVED' || c.status === 'REJECTED' ? 'green' : 'red'}>{c.status}</Badge>
-                  </td>
-                  <td className="max-w-xs truncate">{c.description}</td>
-                  <td className="whitespace-nowrap">{formatSeoul(c.createdAt, false)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="space-y-2">
+          {rows.map(({ claim: c, shipmentCode }) => (
+            <section key={c.id} className="card space-y-1 text-sm">
+              <div className="flex items-start justify-between gap-2">
+                <p>
+                  <b>{CLAIM_TYPE_LABELS[c.claimType]}</b> · <span className="font-mono">{c.code}</span> ·{' '}
+                  <Link className="font-mono text-brand-700" href={`/merchant/shipments/${c.shipmentId}`}>
+                    {shipmentCode}
+                  </Link>
+                </p>
+                <Badge tone={c.status === 'RESOLVED' || c.status === 'REJECTED' ? 'green' : 'red'}>{CLAIM_STATUS_LABELS[c.status]}</Badge>
+              </div>
+              <p>{c.description}</p>
+              <p className="text-xs text-slate-500">
+                접수 {formatSeoul(c.createdAt, false)}
+                {c.dueAt && !['RESOLVED', 'REJECTED'].includes(c.status) && ` · 처리 기한 ${formatSeoul(c.dueAt)}`}
+              </p>
+              {c.resolutionNote && <p>처리 결과: {c.resolutionNote}</p>}
+              {c.merchantResponse ? <p className="text-slate-700">답변: {c.merchantResponse}</p> : !['RESOLVED', 'REJECTED'].includes(c.status) && <ClaimResponseForm claimId={c.id} />}
+            </section>
+          ))}
         </div>
       )}
     </>
