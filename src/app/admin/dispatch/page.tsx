@@ -4,11 +4,17 @@ import { addDays, formatSeoulTime, seoulDate } from '@/server/lib/clock';
 import { Badge, Empty, PageHeader } from '@/components/ui';
 import { ActionButton } from '@/components/ActionButton';
 import { AssignControl, PlanButtons } from '@/components/admin/AdminWidgets';
+import { ReplacementAssign } from '@/components/admin/ReplacementAssign';
+import { listReplacements, replacementCandidates } from '@/server/modules/trips/replacement.service';
 
 export default async function DispatchPage({ searchParams }: { searchParams: Promise<{ date?: string }> }) {
   const sp = await searchParams;
   const date = sp.date && /^\d{4}-\d{2}-\d{2}$/.test(sp.date) ? sp.date : addDays(seoulDate(), 1);
   const board = await getDispatchBoard(date);
+  const replacements = await listReplacements(date);
+  const candidates = new Map<string, Array<{ driverId: string; label: string }>>();
+  for (const r of replacements.filter((x) => ['OPEN', 'ESCALATED'].includes(x.status)))
+    candidates.set(r.id, (await replacementCandidates(date, r.fromDriverId)).map((c) => ({ driverId: c.driverId, label: `${c.team} · ${c.driverName}` })));
   const teamOptions = board.teams.filter((t) => t.shift && t.vehicleActive && (!t.route || ['PLANNED', 'IN_PROGRESS'].includes(t.route.status))).map((t) => ({ teamId: t.teamId, label: `${t.name} (${t.vehicleName})` }));
   return (
     <>
@@ -28,6 +34,31 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
       <div className="mb-4">
         <PlanButtons date={date} />
       </div>
+      {replacements.length > 0 && (
+        <section className="card mb-4 space-y-2" data-testid="replacements">
+          <h2 className="font-semibold">기사 대체 요청 {replacements.filter((r) => ['OPEN', 'ESCALATED'].includes(r.status)).length}건 진행 중</h2>
+          <p className="text-xs text-slate-500">기사 확정 예약은 날짜·시간을 바꾸지 않습니다. 담당 변경은 대체 기사 배정으로만 가능하며, 배정 전까지 원래 기사가 책임집니다.</p>
+          <ul className="space-y-2 text-sm">
+            {replacements.map((r) => (
+              <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1">
+                <span>
+                  {r.code} · {r.district ?? r.zone} · {r.window} · {r.fromDriverName} ({r.reason})
+                </span>
+                {r.status === 'ACCEPTED' ? (
+                  <Badge tone="green">대체 완료</Badge>
+                ) : r.status === 'CANCELLED' ? (
+                  <Badge tone="gray">철회</Badge>
+                ) : (
+                  <span className="flex flex-wrap items-center gap-1">
+                    <Badge tone={r.status === 'ESCALATED' ? 'red' : 'amber'}>{r.status === 'ESCALATED' ? '기한 경과 · 운영 배정 필요' : `기사 모집 중 (~${formatSeoulTime(r.escalateAt)})`}</Badge>
+                    <ReplacementAssign id={r.id} candidates={candidates.get(r.id) ?? []} />
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {board.requests.length > 0 && (
         <section className="card mb-4 space-y-2" data-testid="booking-requests">
           <h2 className="font-semibold">결제 전 예약 신청 {board.requests.length}건</h2>

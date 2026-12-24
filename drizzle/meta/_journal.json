@@ -22,6 +22,20 @@
       "when": 1798094224427,
       "tag": "0002_driver_trips_payouts",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798097916911,
+      "tag": "0003_replacements_fee_policies",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798097917523,
+      "tag": "0004_booking_date_lock",
+      "breakpoints": true
     }
   ]
 }

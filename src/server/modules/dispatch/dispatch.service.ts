@@ -479,6 +479,12 @@ export async function unassignStop(actor: Actor, stopId: string) {
       await audit(tx, actor, 'dispatch.unassign_pickup', 'route_stop', st.id, { pickupId: st.pickupId });
       return { ok: true };
     }
+    if (st.bookingId) {
+      const [bk] = await tx.select().from(bookings).where(eq(bookings.id, st.bookingId));
+      // 고객 날짜 고정: 기사 확정 예약은 운영자가 임의로 빼지 못하고, 대체 기사 배정으로만 담당을 바꾼다
+      if (bk?.driverConfirmedAt && ['PENDING_PAYMENT', 'CONFIRMED'].includes(bk.status))
+        throw new AppError('CONFLICT', '기사 확정 예약은 배차에서 뺄 수 없습니다. 기사 대체(대체 기사 배정)로만 변경할 수 있습니다.');
+    }
     const [s] = await tx.select().from(shipments).where(eq(shipments.id, st.shipmentId));
     if (s?.status !== 'ALLOCATED') throw new AppError('CONFLICT', '이미 출발한 배송은 해제할 수 없습니다.');
     await tx.delete(routeStops).where(eq(routeStops.id, st.id));

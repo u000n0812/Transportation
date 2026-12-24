@@ -104,7 +104,11 @@ describe('예약 신청 → 기사 확정 → 결제 → 확정 → 취소 (capa
     // 기사 정산: 배송일 17:00 지급 예약
     const [po] = await getDb().select().from(driverPayouts).where(eq(driverPayouts.bookingId, booking.id));
     expect(po!.status).toBe('SCHEDULED');
-    expect(po!.amountKrw).toBe(booking.totalKrw);
+    // 기사 확정 시 고정한 보상액 = 결제액 − 수수료
+    const [bPay] = await getDb().select().from(bookings).where(eq(bookings.id, booking.id));
+    expect(po!.amountKrw).toBe(bPay!.driverPayKrw);
+    expect(po!.grossKrw).toBe(booking.totalKrw);
+    expect(po!.feeKrw + po!.amountKrw).toBe(booking.totalKrw);
     expect(po!.payoutAt.getTime()).toBe(seoulDateTime(booking.deliveryDate, '17:00').getTime());
 
     // 재승인 요청은 멱등 (reserved 이중 증가 없음)

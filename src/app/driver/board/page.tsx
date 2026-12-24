@@ -4,8 +4,11 @@ import { getTripBoard } from '@/server/modules/trips/trip.service';
 import { addDays, formatSeoul, formatSeoulTime, seoulDate } from '@/server/lib/clock';
 import { Badge, Empty, PageHeader } from '@/components/ui';
 import { TripPlanner } from '@/components/driver/TripPlanner';
+import { ReplacementRequest } from '@/components/driver/ReplacementRequest';
+import { ActionButton } from '@/components/ActionButton';
 
 const krw = (n: number) => `${n.toLocaleString('ko-KR')}원`;
+const pct = (r: number) => `${Math.round(r * 1000) / 10}%`;
 const PAYOUT_LABEL: Record<string, string> = { SCHEDULED: '지급 예정', PAID: '지급 완료', ON_HOLD: '보류(확인 중)', CANCELLED: '취소' };
 
 /**
@@ -62,6 +65,18 @@ export default async function DriverBoard({ searchParams }: { searchParams: Prom
                   {formatSeoulTime(s.plannedArrivalAt)}{' '}
                   {s.paid === null ? null : s.paid ? <Badge tone="green">결제 완료</Badge> : <Badge tone="amber">고객 결제 대기</Badge>}
                 </span>
+                {s.kind === 'DELIVERY' && s.status === 'PENDING' && board.myTrip?.status === 'PLANNED' && (
+                  <span className="w-full text-right">
+                    {s.replacement ? (
+                      <span className="inline-flex items-center gap-1" data-testid={`replace-pending-${s.code}`}>
+                        <Badge tone={s.replacement.status === 'ESCALATED' ? 'red' : 'amber'}>{s.replacement.status === 'ESCALATED' ? '운영자 배정 대기' : '대체 기사 찾는 중'}</Badge>
+                        <ActionButton endpoint={`/api/driver/replacements/${s.replacement.id}/withdraw`} label="철회" />
+                      </span>
+                    ) : (
+                      <ReplacementRequest stopId={s.id} code={s.code} />
+                    )}
+                  </span>
+                )}
               </li>
             ))}
           </ol>
@@ -70,6 +85,62 @@ export default async function DriverBoard({ searchParams }: { searchParams: Prom
           </Link>
         </section>
       )}
+
+      {board.replacements.length > 0 && (
+        <section className="card mb-3 space-y-2" data-testid="replacement-board">
+          <h2 className="font-semibold">대체 요청 {board.replacements.length}건 — 같은 날짜·시간 그대로 넘겨받기</h2>
+          <p className="text-xs text-slate-500">다른 기사가 빠져야 하는 확정 배송입니다. 넘겨받으면 고객 날짜·시간과 보상액은 그대로이고 담당만 바뀝니다.</p>
+          <ul className="space-y-2 text-sm">
+            {board.replacements.map((r) => (
+              <li key={r.id} className={`rounded-lg border p-2 ${r.eligible ? 'border-slate-200' : 'border-slate-100 bg-slate-50 text-slate-400'}`}>
+                <div className="flex flex-wrap justify-between gap-1">
+                  <b>
+                    {r.district ?? r.zone} · {r.window}
+                  </b>
+                  <span>{r.payKrw.toLocaleString('ko-KR')}원</span>
+                </div>
+                <p className="text-xs">
+                  {r.units} units · {r.workers}인 작업 · 사유: {r.reason} {r.paid ? '· 결제 완료' : '· 고객 결제 대기'}
+                </p>
+                {!r.eligible && <p className="text-xs text-rose-600">{r.reasons.join(', ')}</p>}
+                {r.eligible && board.editable !== undefined && (
+                  <div className="mt-1">
+                    <ActionButton endpoint={`/api/driver/replacements/${r.id}/accept`} label="넘겨받기" className="btn-primary btn-sm" confirm="이 배송을 같은 날짜·시간대로 넘겨받을까요?" />
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="card mb-3 space-y-1 text-sm" data-testid="fee-policy">
+        <h2 className="font-semibold">수수료·보상 기준</h2>
+        {board.feePolicy.mode === 'SUBSCRIPTION' ? (
+          <p>
+            건당 수수료 <b>0%</b> · 월 정액 {board.feePolicy.subscriptionMonthlyKrw.toLocaleString('ko-KR')}원
+          </p>
+        ) : (
+          <p>
+            기본 수수료 <b>{pct(board.feePolicy.baseRate)}</b> (상한 {pct(board.feePolicy.maxFeeRate)}) · {board.feePolicy.earlyConfirmDays}일 전 조기 확정 -{pct(board.feePolicy.earlyConfirmDiscount)}p · 왕복(귀로 집하) -{pct(board.feePolicy.roundTripDiscount)}p
+          </p>
+        )}
+        <p className="text-xs text-slate-600">
+          최저 보상: 건당 {board.feePolicy.minPayPerJobKrw.toLocaleString('ko-KR')}원 · 시간당 {board.feePolicy.minPayPerHourKrw.toLocaleString('ko-KR')}원 — 못 미치면 수수료를 먼저 줄입니다. 확정한 운행의 보상액은 이후 정책이 바뀌어도 그대로입니다.
+        </p>
+        {board.feePolicy.upcoming.length > 0 ? (
+          <ul className="text-xs text-amber-800" data-testid="fee-upcoming">
+            {board.feePolicy.upcoming.map((u, i) => (
+              <li key={i}>
+                예정 변경 {formatSeoul(u.effectiveFrom, false)}: {u.mode === 'SUBSCRIPTION' ? '정액제' : `기본 ${pct(u.baseRate)}`} {u.note ? `(${u.note})` : ''}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-slate-500">예정된 정책 변경 없음 · 변경 시 {board.feePolicy.noticeDays}일 전에 이곳에 공지</p>
+        )}
+        <p className="text-xs text-slate-400">수수료율·최저 보상은 가정값입니다.</p>
+      </section>
 
       {board.team && (
         <TripPlanner
@@ -95,7 +166,8 @@ export default async function DriverBoard({ searchParams }: { searchParams: Prom
                   {p.date} · {p.bookingCode}
                 </span>
                 <span>
-                  {krw(p.amountKrw)} <Badge tone={p.status === 'PAID' ? 'green' : p.status === 'ON_HOLD' ? 'amber' : 'gray'}>{PAYOUT_LABEL[p.status] ?? p.status}</Badge>
+                  {krw(p.amountKrw)}
+                  {p.feeKrw > 0 && <span className="text-xs text-slate-500"> (결제 {krw(p.grossKrw)} − 수수료 {krw(p.feeKrw)})</span>} <Badge tone={p.status === 'PAID' ? 'green' : p.status === 'ON_HOLD' ? 'amber' : 'gray'}>{PAYOUT_LABEL[p.status] ?? p.status}</Badge>
                 </span>
               </li>
             ))}

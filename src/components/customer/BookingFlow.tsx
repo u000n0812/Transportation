@@ -827,7 +827,7 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
           <dt className="text-slate-500">결제금액</dt>
           <dd className="col-span-2">{krw(b.totalKrw)}</dd>
         </dl>
-        {b.driverConfirmedAt && <p className="rounded-md bg-emerald-50 px-2 py-1 text-xs text-emerald-800" data-testid="date-locked">차량·기사·재고가 확정된 일정입니다. 회사 사정으로 날짜를 바꾸지 않습니다.</p>}
+        {b.driverConfirmedAt && <p className="rounded-md bg-emerald-50 px-2 py-1 text-xs text-emerald-800" data-testid="date-locked">차량·기사·재고가 확정된 일정입니다. 회사 사정으로 날짜를 바꾸지 않으며, 기사에게 사정이 생기면 다른 기사가 같은 날짜·시간에 배송합니다.</p>}
         {b.provisional && <p className="text-xs text-blue-700">입고 전 예약입니다. 입고가 지연되면 일정 조정을 안내드립니다.</p>}
         {b.needsReschedule && <p className="rounded-md bg-rose-50 px-2 py-1 text-xs text-rose-700">입고 일정 변경으로 배송일 조정이 필요합니다. 일정 변경을 진행해 주세요.</p>}
         <p className="text-xs text-slate-500">취소/변경 정책: {ctx.cancellation.note}</p>

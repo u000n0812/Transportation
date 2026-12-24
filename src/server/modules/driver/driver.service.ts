@@ -4,6 +4,7 @@ import { getDb, type DbOrTx, type Tx } from '../../db/client';
 import {
   addresses,
   bookings,
+  driverReplacements,
   customers,
   deliveryTeams,
   driverLocations,
@@ -135,6 +136,8 @@ export async function startRoute(actor: Actor, routeId: string) {
     await guardRouteDate(route.date);
     if (route.status !== 'PLANNED') throw new AppError('CONFLICT', '이미 시작되었거나 종료된 route 입니다.');
     await tx.update(routes).set({ status: 'IN_PROGRESS', actualStartedAt: now() }).where(eq(routes.id, routeId));
+    // 출발했으면 이 운행의 미처리 대체 요청은 자동 철회 (원래 기사가 수행)
+    await tx.update(driverReplacements).set({ status: 'CANCELLED', resolvedAt: now() }).where(and(eq(driverReplacements.fromRouteId, routeId), inArray(driverReplacements.status, ['OPEN', 'ESCALATED'])));
     const all = await tx.select().from(routeStops).where(and(eq(routeStops.routeId, routeId), eq(routeStops.status, 'PENDING'))).orderBy(asc(routeStops.sequence));
     for (const st of all.filter((x) => x.kind === 'PICKUP')) await tx.update(routeStops).set({ locked: true }).where(eq(routeStops.id, st.id));
     // 상차는 결제 완료된 배송 물품만. 결제 기한이 지나지 않은 미결제 건은 싣지 않고 운행에서 뺀다

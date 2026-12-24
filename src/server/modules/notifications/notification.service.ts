@@ -20,6 +20,7 @@ export const NOTIFICATION_EVENTS = [
   'INBOUND_DAMAGED',
   'DRIVER_CONFIRMED',
   'PAYMENT_EXPIRED',
+  'DRIVER_CHANGED',
 ] as const;
 export type NotificationEvent = (typeof NOTIFICATION_EVENTS)[number];
 export type Channel = 'SMS' | 'KAKAO' | 'PUSH' | 'EMAIL';
@@ -66,6 +67,7 @@ const TEMPLATES: Record<NotificationEvent, (v: Record<string, unknown>) => strin
   CLAIM_UPDATED: (v) => `[BigSlot] ${v.code} 클레임 상태: ${v.status}`,
   INBOUND_DAMAGED: (v) => `[BigSlot] ${v.code} 입고 검수 중 파손이 확인되었습니다. 확인 부탁드립니다.`,
   DRIVER_CONFIRMED: (v) => `[BigSlot] ${v.code} 기사·차량이 확정되었습니다 (${v.date} ${v.window}). ${v.due} 까지 결제하시면 이 일정으로 확정됩니다.`,
+  DRIVER_CHANGED: (v) => `[BigSlot] ${v.code} 담당 기사가 변경되었습니다. 받으시는 날짜·시간(${v.date} ${v.window})은 그대로입니다.`,
   PAYMENT_EXPIRED: (v) => `[BigSlot] ${v.code} 결제 기한이 지나 예약 신청이 취소되었습니다. 다시 날짜를 선택해 주세요.`,
 };
 

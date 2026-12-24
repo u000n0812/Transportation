@@ -9,6 +9,7 @@ import {
   customers,
   deliverySlots,
   deliveryTeams,
+  driverReplacements,
   driverShifts,
   drivers,
   inbounds,
@@ -586,6 +587,7 @@ export async function cancelBooking(actorOrAccess: { actor: Actor } | { access: 
     if (!rule.allowed && actor.role !== 'ROLE_ADMIN') throw new AppError('CONFLICT', '배송 출발 이후에는 취소할 수 없습니다. 고객센터로 문의해 주세요.');
     await releaseBookingCapacity(tx, b);
     await cancelPayoutForBooking(tx, b.id);
+    await tx.update(driverReplacements).set({ status: 'CANCELLED', resolvedAt: now() }).where(and(eq(driverReplacements.bookingId, b.id), inArray(driverReplacements.status, ['OPEN', 'ESCALATED'])));
     const fee = Math.min(rule.feeKrw, b.totalKrw);
     await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: stage, cancelFeeKrw: fee, updatedAt: now() }).where(eq(bookings.id, b.id));
     if (stopRouteId) await recomputeRouteTimings(tx, stopRouteId);
@@ -615,6 +617,7 @@ export async function rescheduleBooking(access: CustomerAccess, user: SessionUse
     const [b] = await tx.select().from(bookings).where(eq(bookings.id, input.bookingId)).for('update');
     if (!b || b.shipmentId !== s.id) throw notFound('예약');
     if (b.status !== 'CONFIRMED') throw new AppError('CONFLICT', '확정된 예약만 일정 변경할 수 있습니다.');
+    if (b.driverConfirmedAt) throw new AppError('CONFLICT', '기사·차량이 확정된 예약은 날짜를 바꾸지 않습니다. 취소 후 다시 예약해 주세요.');
     if (s.status === 'ALLOCATED' || cancellationStage(s.status, true) !== 'AFTER_BOOKING') throw new AppError('CONFLICT', '배차 이후에는 고객센터를 통해 일정 변경이 가능합니다.');
     const [hold] = await tx.select().from(bookingHolds).where(eq(bookingHolds.id, input.holdId)).for('update');
     if (!hold || hold.shipmentId !== s.id || hold.status !== 'ACTIVE' || hold.expiresAt < now()) throw new AppError('HOLD_EXPIRED', '새 시간대 홀드가 유효하지 않습니다.');

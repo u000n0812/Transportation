@@ -606,6 +606,10 @@ export const bookings = pgTable(
      */
     driverConfirmedAt: ts('driver_confirmed_at'),
     paymentDueAt: ts('payment_due_at'),
+    /** 기사 확정 시점에 고정한 수수료율·기사 보상액 (이후 정책 변경·기사 대체와 무관하게 유지) */
+    feePolicyId: uuid('fee_policy_id'),
+    driverFeeRate: doublePrecision('driver_fee_rate'),
+    driverPayKrw: integer('driver_pay_krw'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -1065,6 +1069,9 @@ export const driverPayouts = pgTable(
       .notNull()
       .references(() => drivers.id),
     amountKrw: integer('amount_krw').notNull(),
+    /** 고객 결제액과 플랫폼 수수료 (기사 화면에 그대로 공개) */
+    grossKrw: integer('gross_krw').notNull().default(0),
+    feeKrw: integer('fee_krw').notNull().default(0),
     payoutAt: ts('payout_at').notNull(),
     /** SCHEDULED | PAID | ON_HOLD | CANCELLED */
     status: text('status').notNull().default('SCHEDULED'),
@@ -1074,6 +1081,65 @@ export const driverPayouts = pgTable(
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex('driver_payouts_booking_uq').on(t.bookingId), index('driver_payouts_due_idx').on(t.status, t.payoutAt)],
+);
+
+/**
+ * 기사 대체 요청. 기사 확정 후 기사가 빠지려면 다른 기사가 같은 날짜·시간대로 넘겨받아야만 한다.
+ * 넘겨받기 전까지 원래 기사가 책임지며, 고객의 날짜·시간은 바뀌지 않는다.
+ * OPEN → ACCEPTED(대체 완료) | CANCELLED(요청 철회) / OPEN → ESCALATED(기한 경과, 운영자 배정 필요) → ACCEPTED
+ */
+export const driverReplacements = pgTable(
+  'driver_replacements',
+  {
+    id: id(),
+    bookingId: uuid('booking_id')
+      .notNull()
+      .references(() => bookings.id),
+    date: date('date', { mode: 'string' }).notNull(),
+    fromDriverId: uuid('from_driver_id')
+      .notNull()
+      .references(() => drivers.id),
+    fromRouteId: uuid('from_route_id')
+      .notNull()
+      .references(() => routes.id),
+    toDriverId: uuid('to_driver_id').references(() => drivers.id),
+    toRouteId: uuid('to_route_id').references(() => routes.id),
+    status: text('status').notNull().default('OPEN'),
+    reason: text('reason').notNull(),
+    escalateAt: ts('escalate_at').notNull(),
+    requestedBy: uuid('requested_by'),
+    resolvedBy: uuid('resolved_by'),
+    resolvedAt: ts('resolved_at'),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex('driver_replacements_open_uq').on(t.bookingId).where(sql`${t.status} IN ('OPEN','ESCALATED')`),
+    index('driver_replacements_date_idx').on(t.date, t.status),
+  ],
+);
+
+/**
+ * 기사 수수료 정책 (버전 관리). 변경은 고지 기간 이후에만 효력이 생기고, 이미 확정된 운행에는 소급하지 않는다.
+ * mode RATE: 건당 수수료율 / SUBSCRIPTION: 건당 수수료 0 + 월 정액 (운송주선업 허가 없이 건당 수수료를 받을 수 없게 되는 개정법 대비)
+ */
+export const feePolicies = pgTable(
+  'fee_policies',
+  {
+    id: id(),
+    effectiveFrom: ts('effective_from').notNull(),
+    mode: text('mode').notNull().default('RATE'),
+    baseRate: doublePrecision('base_rate').notNull(),
+    earlyConfirmDays: integer('early_confirm_days').notNull().default(2),
+    earlyConfirmDiscount: doublePrecision('early_confirm_discount').notNull().default(0),
+    roundTripDiscount: doublePrecision('round_trip_discount').notNull().default(0),
+    minPayPerJobKrw: integer('min_pay_per_job_krw').notNull().default(0),
+    minPayPerHourKrw: integer('min_pay_per_hour_krw').notNull().default(0),
+    subscriptionMonthlyKrw: integer('subscription_monthly_krw').notNull().default(0),
+    note: text('note'),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+  },
+  (t) => [index('fee_policies_effective_idx').on(t.effectiveFrom)],
 );
 
 export type ShipmentStatus = (typeof shipmentStatusEnum.enumValues)[number];

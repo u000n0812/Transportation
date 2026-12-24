@@ -19,6 +19,7 @@ type Req = {
   eligible: boolean;
   reasons: string[];
   payKrw: number;
+  pay: { grossKrw: number; feeKrw: number; feeRate: number; perHourKrw: number; floorApplied: boolean; belowFloor: boolean };
 };
 type Pickup = { id: string; zone: string; district: string; window: string; units: number };
 type Preview = {
@@ -31,6 +32,9 @@ type Preview = {
   endAt: string | null;
   pickupsAdded: number;
   payKrw: number;
+  feeKrw: number;
+  grossKrw: number;
+  pay: Array<{ bookingId: string; feeRate: number; perHourKrw: number; discounts: string[]; floorApplied: boolean; belowFloor: boolean }>;
   paymentDueAt?: string;
 };
 
@@ -134,6 +138,11 @@ export function TripPlanner({ date, editable, zones, requests, pickups, workers 
                     {r.units} units · {r.weightKg}kg · {r.workers}인 작업{r.install ? ' · 설치' : ''} · {r.inventoryReady ? '거점 재고 확인됨' : '입고 전'}
                     {r.workers > workers ? ' · 내 팀 인원 부족' : ''}
                   </span>
+                  <span className="block text-xs text-slate-500" data-testid="pay-breakdown">
+                    결제 {krw(r.pay.grossKrw)} − 수수료 {krw(r.pay.feeKrw)} ({Math.round(r.pay.feeRate * 1000) / 10}%) = 기사 {krw(r.payKrw)} · 시간당 약 {krw(r.pay.perHourKrw)}
+                    {r.pay.floorApplied && ' · 최저 보상 적용'}
+                    {r.pay.belowFloor && <b className="text-rose-600"> · 단가 미달(운영 검토)</b>}
+                  </span>
                   {!r.eligible && r.reasons.length > 0 && <span className="block text-xs text-rose-600">{r.reasons.join(', ')}</span>}
                 </span>
               </label>
@@ -154,8 +163,10 @@ export function TripPlanner({ date, editable, zones, requests, pickups, workers 
             {direction === 'ROUND_TRIP' && ` (빈 차 복귀 기준 ${preview.baselineEmptyKm.toFixed(1)}km)`} · 종료 예상 {preview.endAt ?? '-'}
           </p>
           <p>
-            귀로 집하 {preview.pickupsAdded}건 · 예상 수입 <b>{krw(preview.payKrw)}</b> (결제 완료분만 지급)
+            귀로 집하 {preview.pickupsAdded}건 · 예상 수입 <b>{krw(preview.payKrw)}</b> (결제 {krw(preview.grossKrw)} − 수수료 {krw(preview.feeKrw)}, 결제 완료분만 지급)
           </p>
+          {[...new Set(preview.pay.flatMap((p) => p.discounts))].length > 0 && <p className="text-xs text-emerald-700">수수료 할인: {[...new Set(preview.pay.flatMap((p) => p.discounts))].join(', ')}</p>}
+          <p className="text-xs text-slate-500">확정하면 이 보상액이 고정됩니다 (이후 수수료 정책이 바뀌어도 유지).</p>
         </div>
       )}
       {done && (

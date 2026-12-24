@@ -114,6 +114,18 @@ test('5. 고객: 확정된 차량·기사·재고 확인 → 결제 실패 후 �
   expect(text).toMatch(/(\d{1,2})\/(\d{1,2})\(/);
 });
 
+test('5-1. 기사: 확정 배송 대체 요청 → 철회 (요청만으로는 운행에서 빠지지 않음)', async ({ page }) => {
+  await login(page, 'driver@example.test');
+  await page.goto(`/driver/board?date=${bookingDate}`);
+  await expect(page.getByTestId('fee-policy')).toContainText('최저 보상');
+  await page.getByTestId(`replace-open-${shipmentCode}`).click();
+  await page.getByTestId('replace-submit').click();
+  const pending = page.getByTestId(`replace-pending-${shipmentCode}`);
+  await expect(pending).toBeVisible();
+  await pending.getByRole('button', { name: '철회' }).click();
+  await expect(page.getByTestId(`replace-open-${shipmentCode}`)).toBeVisible();
+});
+
 test('6. 기사: 배송 시작 → 도착 → 사진/수령확인 → 완료', async ({ page }) => {
   await login(page, 'driver@example.test');
   page.on('dialog', (d) => d.accept());

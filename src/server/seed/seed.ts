@@ -37,6 +37,7 @@ import { inspectShipment, markArrived } from '../modules/inbound/inbound.service
 import { planRoutes } from '../modules/dispatch/dispatch.service';
 import { confirmRequestByOps } from '../modules/trips/trip.service';
 import { runPayoutsJob } from '../modules/payouts/payout.service';
+import { requestReplacement } from '../modules/trips/replacement.service';
 import { requestPickup } from '../modules/inbound/pickup.service';
 import { arriveStop, completeStop, failStop, startInstall, startRoute } from '../modules/driver/driver.service';
 import { createClaim } from '../modules/claims/claim.service';
@@ -357,6 +358,16 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
       await customerBooks(o.bookingToken, date, windows[(i + 1) % 4]!, SITE_EASY, i === 0 ? 'paid' : i % 2 === 0 ? 'request' : 'driver');
     }
     await planRoutes(admin, addDays(today, 1), 'plan');
+    // 기사 대체 요청 샘플: 모레 확정 운행의 1건을 기사 1이 다른 기사에게 넘기려는 상태 (날짜·시간 고정, 운영자 배정 또는 다른 기사 수락 대기)
+    {
+      const [st] = await db
+        .select({ id: routeStops.id })
+        .from(routeStops)
+        .innerJoin(routes, eq(routes.id, routeStops.routeId))
+        .where(and(eq(routes.date, addDays(today, 2)), eq(routeStops.kind, 'DELIVERY'), eq(routeStops.status, 'PENDING')))
+        .limit(1);
+      if (st) await requestReplacement(admin, { stopId: st.id, reason: '차량 정비 일정 (샘플)' });
+    }
     log('upcoming bookings ready');
 
     // ---------------- 4) 보관 중 · 예약 대기 4건 (데모 고객 2건 포함)

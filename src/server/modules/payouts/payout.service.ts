@@ -26,10 +26,12 @@ export const payoutProvider: PayoutProvider = new MockPayoutProvider();
 export async function schedulePayout(tx: Tx, input: { booking: typeof bookings.$inferSelect; paymentId: string; routeId: string }) {
   const cfg = await getSetting('payout', tx);
   const [route] = await tx.select().from(routes).where(eq(routes.id, input.routeId));
-  const amount = Math.round(input.booking.totalKrw * cfg.driverShareRate);
+  // 기사 확정 시 고정한 보상액을 그대로 지급 (없으면 수수료 0 — 운영자 직접 확정 등 예외)
+  const gross = input.booking.totalKrw;
+  const amount = input.booking.driverPayKrw ?? gross;
   await tx
     .insert(driverPayouts)
-    .values({ bookingId: input.booking.id, paymentId: input.paymentId, routeId: input.routeId, driverId: route!.driverId, amountKrw: amount, payoutAt: seoulDateTime(input.booking.deliveryDate, cfg.payoutTime) })
+    .values({ bookingId: input.booking.id, paymentId: input.paymentId, routeId: input.routeId, driverId: route!.driverId, amountKrw: amount, grossKrw: gross, feeKrw: gross - amount, payoutAt: seoulDateTime(input.booking.deliveryDate, cfg.payoutTime) })
     .onConflictDoNothing();
 }
 
@@ -75,7 +77,7 @@ export async function runPayoutsJob(): Promise<{ paid: number; held: number }> {
 
 export async function listDriverPayouts(driverId: string, limit = 30) {
   return getDb()
-    .select({ id: driverPayouts.id, amountKrw: driverPayouts.amountKrw, payoutAt: driverPayouts.payoutAt, status: driverPayouts.status, holdReason: driverPayouts.holdReason, paidAt: driverPayouts.paidAt, bookingCode: bookings.code, date: bookings.deliveryDate })
+    .select({ id: driverPayouts.id, amountKrw: driverPayouts.amountKrw, grossKrw: driverPayouts.grossKrw, feeKrw: driverPayouts.feeKrw, payoutAt: driverPayouts.payoutAt, status: driverPayouts.status, holdReason: driverPayouts.holdReason, paidAt: driverPayouts.paidAt, bookingCode: bookings.code, date: bookings.deliveryDate })
     .from(driverPayouts)
     .innerJoin(bookings, eq(bookings.id, driverPayouts.bookingId))
     .where(eq(driverPayouts.driverId, driverId))

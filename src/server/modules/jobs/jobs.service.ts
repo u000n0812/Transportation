@@ -8,6 +8,7 @@ import { purgeOldLocations } from '../driver/driver.service';
 import { logger } from '../../lib/logger';
 import { expireUnpaidBookingsJob } from '../trips/trip.service';
 import { runPayoutsJob } from '../payouts/payout.service';
+import { escalateReplacementsJob } from '../trips/replacement.service';
 
 /**
  * 백그라운드 작업 (MVP: 단순 함수 + `npm run jobs` 1회 실행 / cron 연동).
@@ -39,6 +40,7 @@ export async function runAllJobs() {
   const purged = await purgeOldLocations();
   const unpaidCancelled = await expireUnpaidBookingsJob();
   const payouts = await runPayoutsJob();
-  logger.info('jobs done', { expired, dayBefore, purged, unpaidCancelled, ...payouts });
-  return { expired, dayBefore, purged, unpaidCancelled, payouts };
+  const replacementsEscalated = await escalateReplacementsJob();
+  logger.info('jobs done', { expired, dayBefore, purged, unpaidCancelled, replacementsEscalated, ...payouts });
+  return { expired, dayBefore, purged, unpaidCancelled, payouts, replacementsEscalated };
 }

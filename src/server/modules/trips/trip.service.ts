@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, isNull, lt, lte, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb, type Tx } from '../../db/client';
-import { addresses, bookings, deliveryTeams, inboundPickups, routeStops, routes, shipments } from '../../db/schema';
+import { addresses, bookings, deliveryTeams, driverReplacements, inboundPickups, routeStops, routes, shipments } from '../../db/schema';
 import { AppError, forbidden, notFound } from '../../lib/errors';
 import { formatSeoul, minutesToHhmm, now, seoulDate, seoulDateTime } from '../../lib/clock';
 import { audit, SYSTEM_ACTOR, type Actor } from '../audit/audit.service';
@@ -11,6 +11,12 @@ import { baselineEmptyKm, buildDelivery, buildFromStop, buildMatrix, buildPickup
 import { HeuristicRoutingEngine, staticViolations } from '../routing/routing-engine';
 import { confirmBookingInTx, releaseBookingCapacity } from '../booking/booking.service';
 import { listDriverPayouts } from '../payouts/payout.service';
+import { listReplacements } from './replacement.service';
+import { computeDriverPay, getFeePolicyAt, upcomingFeePolicies } from '../payouts/fee-policy';
+
+function daysBetween(from: string, to: string): number {
+  return Math.round((Date.parse(to + 'T00:00:00Z') - Date.parse(from + 'T00:00:00Z')) / 86_400_000);
+}
 
 /**
  * 기사 운행 일정 (출발 전 확정 방식).
@@ -30,7 +36,7 @@ export const TripInputSchema = z.object({
 });
 export type TripInput = z.infer<typeof TripInputSchema>;
 
-function driverIdOf(actor: Actor, override?: string): string {
+export function driverIdOf(actor: Actor, override?: string): string {
   if (actor.role === 'ROLE_ADMIN' || actor.role === 'ROLE_OPS_MANAGER' || actor.role === 'ROLE_DISPATCHER') {
     if (override) return override;
     if (actor.driverId) return actor.driverId;
@@ -43,7 +49,7 @@ function driverIdOf(actor: Actor, override?: string): string {
   throw forbidden('기사 계정만 사용할 수 있습니다.');
 }
 
-async function teamFor(tx: Tx, driverId: string, date: string): Promise<TeamMeta | null> {
+export async function teamFor(tx: Tx, driverId: string, date: string): Promise<TeamMeta | null> {
   const [row] = await tx.select({ id: deliveryTeams.id }).from(deliveryTeams).where(and(eq(deliveryTeams.date, date), eq(deliveryTeams.driverId, driverId), eq(deliveryTeams.active, true)));
   if (!row) return null;
   const { teams } = await loadTeams(tx, date);
@@ -59,6 +65,8 @@ export async function getTripBoard(actor: Actor, date: string, driverOverride?: 
   return db.transaction(async (tx) => {
     const area = await getSetting('service_area', tx);
     const payoutCfg = await getSetting('payout', tx);
+    const policy = await getFeePolicyAt(now(), tx);
+    const leadDays = daysBetween(seoulDate(), date);
     const zones = Object.entries(area.zones).map(([code, name]) => ({ code, name, districts: Object.entries(area.districts).filter(([, z]) => z === code).map(([d]) => d) }));
     const meta = await teamFor(tx, driverId, date);
     const [route] = meta ? await tx.select().from(routes).where(eq(routes.teamId, meta.team.key)) : [];
@@ -86,10 +94,10 @@ export async function getTripBoard(actor: Actor, date: string, driverOverride?: 
       const reasons: string[] = [];
       const inventoryReady = r.s.status === 'BOOKING_AVAILABLE';
       if (!inventoryReady) reasons.push('거점 입고·검수 전 (재고 미확정)');
-      if (meta) {
-        const d = await buildDelivery(tx, r.s.id).catch(() => null);
-        if (d) reasons.push(...staticViolations(meta.team, d));
-      }
+      const d = await buildDelivery(tx, r.s.id).catch(() => null);
+      if (meta && d) reasons.push(...staticViolations(meta.team, d));
+      // 확정 전 예상 보상 (이동 30분 가정 추정치). 확정 시 실제 경로 기준으로 다시 계산해 고정
+      const pay = computeDriverPay(policy, { grossKrw: r.b.totalKrw, leadDays, roundTrip: false, estMinutes: (d?.serviceMin ?? 30) + 30, maxFeeRate: payoutCfg.maxFeeRate });
       requests.push({
         bookingId: r.b.id,
         code: r.b.code,
@@ -103,7 +111,8 @@ export async function getTripBoard(actor: Actor, date: string, driverOverride?: 
         inventoryReady,
         eligible: Boolean(meta) && reasons.length === 0,
         reasons,
-        payKrw: Math.round(r.b.totalKrw * payoutCfg.driverShareRate),
+        payKrw: pay.driverPayKrw,
+        pay,
       });
     }
     const onRoute = await tx.select({ id: routeStops.pickupId }).from(routeStops).where(and(isNotNull(routeStops.pickupId), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING', 'COMPLETED'])));
@@ -115,6 +124,7 @@ export async function getTripBoard(actor: Actor, date: string, driverOverride?: 
       .where(and(eq(inboundPickups.pickupDate, date), eq(inboundPickups.status, 'REQUESTED')))
       .orderBy(asc(inboundPickups.windowStart));
     const payouts = await listDriverPayouts(driverId, 10);
+    const replacements = await listReplacements(date, driverId);
     return {
       date,
       editable: date > seoulDate(),
@@ -142,13 +152,30 @@ export async function getTripBoard(actor: Actor, date: string, driverOverride?: 
               plannedArrivalAt: x.st.plannedArrivalAt,
               status: x.st.status,
               paid: x.st.kind === 'PICKUP' ? null : x.paid === 'CONFIRMED',
+              bookingId: x.st.bookingId,
+              replacement: replacements.find((rp) => rp.bookingId === x.st.bookingId && rp.mine && ['OPEN', 'ESCALATED'].includes(rp.status)) ?? null,
             })),
           }
         : null,
       requests,
       pickups: pickupRows.filter((r) => !taken.has(r.p.id)).map((r) => ({ id: r.p.id, zone: r.p.zone, district: r.p.district, window: `${r.p.windowStart}-${r.p.windowEnd}`, units: r.units })),
       payouts,
+      /** 다른 기사가 올린 대체 요청 (넘겨받기 가능) */
+      replacements: replacements.filter((rp) => !rp.mine && ['OPEN', 'ESCALATED'].includes(rp.status)),
       payoutTime: payoutCfg.payoutTime,
+      feePolicy: {
+        mode: policy.mode,
+        baseRate: policy.baseRate,
+        maxFeeRate: payoutCfg.maxFeeRate,
+        earlyConfirmDays: policy.earlyConfirmDays,
+        earlyConfirmDiscount: policy.earlyConfirmDiscount,
+        roundTripDiscount: policy.roundTripDiscount,
+        minPayPerJobKrw: policy.minPayPerJobKrw,
+        minPayPerHourKrw: policy.minPayPerHourKrw,
+        subscriptionMonthlyKrw: policy.subscriptionMonthlyKrw,
+        noticeDays: payoutCfg.noticeDays,
+        upcoming: (await upcomingFeePolicies(tx)).map((u) => ({ effectiveFrom: u.effectiveFrom, mode: u.mode, baseRate: u.baseRate, minPayPerJobKrw: u.minPayPerJobKrw, minPayPerHourKrw: u.minPayPerHourKrw, note: u.note })),
+      },
     };
   });
 }
@@ -157,7 +184,7 @@ type PlanOutcome = {
   meta: TeamMeta;
   route: typeof routes.$inferSelect | undefined;
   jobs: Map<string, Job>;
-  planned: { stops: Array<{ deliveryId: string; arrivalMin: number }>; totalKm: number; emptyKm: number; endMin: number } | null;
+  planned: { stops: Array<{ deliveryId: string; arrivalMin: number; workMin: number }>; totalKm: number; emptyKm: number; endMin: number } | null;
   baselineEmptyKm: number;
   missing: Array<{ bookingId: string; reasons: string[] }>;
   pickupsAdded: number;
@@ -231,7 +258,7 @@ async function planTrip(tx: Tx, driverId: string, input: TripInput): Promise<Pla
     meta,
     route,
     jobs,
-    planned: r ? { stops: r.stops.map((st) => ({ deliveryId: st.deliveryId, arrivalMin: st.arrivalMin })), totalKm: r.totalKm, emptyKm: r.emptyKm, endMin: r.endMin } : null,
+    planned: r ? { stops: r.stops.map((st) => ({ deliveryId: st.deliveryId, arrivalMin: st.arrivalMin, workMin: st.legMin + (st.departureMin - st.arrivalMin) })), totalKm: r.totalKm, emptyKm: r.emptyKm, endMin: r.endMin } : null,
     baselineEmptyKm: r ? baselineEmptyKm(meta.team, seq, matrix) : 0,
     missing,
     pickupsAdded,
@@ -239,7 +266,22 @@ async function planTrip(tx: Tx, driverId: string, input: TripInput): Promise<Pla
   };
 }
 
-function summarize(o: PlanOutcome, shareRate: number) {
+type PayCtx = { policy: Awaited<ReturnType<typeof getFeePolicyAt>>; maxFeeRate: number; leadDays: number; roundTrip: boolean };
+
+async function payCtx(tx: Tx, input: TripInput): Promise<PayCtx> {
+  return { policy: await getFeePolicyAt(now(), tx), maxFeeRate: (await getSetting('payout', tx)).maxFeeRate, leadDays: daysBetween(seoulDate(), input.date), roundTrip: input.direction === 'ROUND_TRIP' };
+}
+
+/** 선택한 요청별 보상 (실제 계획 경로의 이동+작업 시간 기준) */
+function payFor(o: PlanOutcome, c: PayCtx) {
+  return o.selected.map((b) => {
+    const st = o.planned?.stops.find((x) => o.jobs.get(x.deliveryId)?.bookingId === b.id);
+    return { bookingId: b.id, ...computeDriverPay(c.policy, { grossKrw: b.totalKrw, leadDays: c.leadDays, roundTrip: c.roundTrip, estMinutes: st?.workMin ?? 60, maxFeeRate: c.maxFeeRate }) };
+  });
+}
+
+function summarize(o: PlanOutcome, c: PayCtx) {
+  const pay = payFor(o, c);
   return {
     feasible: o.missing.length === 0 && o.planned !== null,
     missing: o.missing,
@@ -252,7 +294,11 @@ function summarize(o: PlanOutcome, shareRate: number) {
     baselineEmptyKm: +o.baselineEmptyKm.toFixed(2),
     endAt: o.planned ? minutesToHhmm(o.planned.endMin) : null,
     pickupsAdded: o.pickupsAdded,
-    payKrw: o.selected.reduce((a, b) => a + Math.round(b.totalKrw * shareRate), 0),
+    payKrw: pay.reduce((a, p) => a + p.driverPayKrw, 0),
+    feeKrw: pay.reduce((a, p) => a + p.feeKrw, 0),
+    grossKrw: pay.reduce((a, p) => a + p.grossKrw, 0),
+    pay,
+    feeMode: c.policy.mode,
   };
 }
 
@@ -261,7 +307,7 @@ export async function previewTrip(actor: Actor, input: TripInput) {
   const driverId = driverIdOf(actor, input.driverId);
   return getDb().transaction(async (tx) => {
     const o = await planTrip(tx, driverId, input);
-    return summarize(o, (await getSetting('payout', tx)).driverShareRate);
+    return summarize(o, await payCtx(tx, input));
   });
 }
 
@@ -298,13 +344,20 @@ export async function confirmTrip(actor: Actor, input: TripInput) {
     const t = now();
     // 결제 기한: 확정 후 24시간(설정값), 단 배송일 0시를 넘지 않음
     const due = new Date(Math.min(t.getTime() + cfg.paymentWindowHours * 3_600_000, seoulDateTime(input.date, '00:00').getTime()));
+    const pc = await payCtx(tx, input);
+    const pays = payFor(o, pc);
     for (const b of o.selected) {
-      await tx.update(bookings).set({ driverConfirmedAt: t, paymentDueAt: due, updatedAt: t }).where(eq(bookings.id, b.id));
+      // 수수료율·보상액을 확정 시점 정책으로 고정 (이후 정책 변경·기사 대체에도 유지)
+      const p = pays.find((x) => x.bookingId === b.id)!;
+      await tx
+        .update(bookings)
+        .set({ driverConfirmedAt: t, paymentDueAt: due, feePolicyId: pc.policy.isDefault ? null : pc.policy.id, driverFeeRate: p.feeRate, driverPayKrw: p.driverPayKrw, updatedAt: t })
+        .where(eq(bookings.id, b.id));
       if (b.totalKrw === 0) await confirmBookingInTx(tx, b.id, actor);
       else await notify(tx, 'DRIVER_CONFIRMED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { date: b.deliveryDate, window: `${b.windowStart}-${b.windowEnd}`, due: formatSeoul(due) } });
     }
     await audit(tx, actor, 'trip.confirm', 'route', route!.id, { date: input.date, zone: input.zone, direction: input.direction, bookings: o.selected.length, pickupsAdded: o.pickupsAdded });
-    return { routeId: route!.id, paymentDueAt: due, ...summarize(o, (await getSetting('payout', tx)).driverShareRate) };
+    return { routeId: route!.id, paymentDueAt: due, ...summarize(o, pc) };
   });
 }
 
@@ -355,6 +408,7 @@ export async function expireUnpaidBookingsJob(): Promise<number> {
       await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: paymentExpired ? 'PAYMENT_EXPIRED' : 'NO_DRIVER', updatedAt: now() }).where(eq(bookings.id, b.id));
       const removed = await tx.update(routeStops).set({ status: 'REMOVED' }).where(and(eq(routeStops.bookingId, b.id), eq(routeStops.status, 'PENDING'))).returning({ routeId: routeStops.routeId });
       if (removed[0]) await recomputeRouteTimings(tx, removed[0].routeId);
+      await tx.update(driverReplacements).set({ status: 'CANCELLED', resolvedAt: now() }).where(and(eq(driverReplacements.bookingId, b.id), inArray(driverReplacements.status, ['OPEN', 'ESCALATED'])));
       if (paymentExpired) await notify(tx, 'PAYMENT_EXPIRED', { shipmentId: b.shipmentId, bookingId: b.id });
       else await notify(tx, 'BOOKING_CHANGED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { message: '희망하신 날짜에 확정된 기사가 없어 신청이 취소되었습니다. 다른 날짜를 선택해 주세요.' } });
       await audit(tx, SYSTEM_ACTOR, paymentExpired ? 'booking.payment_expired' : 'booking.no_driver', 'booking', b.id);
