@@ -27,6 +27,9 @@ export async function createPayment(access: CustomerAccess, user: SessionUser | 
     const [b] = await tx.select().from(bookings).where(eq(bookings.id, input.bookingId)).for('update');
     if (!b || b.shipmentId !== shipment.id) throw notFound('예약');
     if (b.status !== 'PENDING_PAYMENT') throw new AppError('CONFLICT', '결제 대기 상태의 예약이 아닙니다.');
+    // 결제는 기사·차량·재고가 확정된 뒤에만, 확정 후 결제 기한 안에서만 가능
+    if (!b.driverConfirmedAt) throw new AppError('CONFLICT', '아직 기사·차량이 확정되지 않았습니다. 확정되면 결제 안내를 드립니다.');
+    if (b.paymentDueAt && b.paymentDueAt < now()) throw new AppError('CONFLICT', '결제 기한이 지났습니다. 다시 날짜를 선택해 주세요.');
     if (input.clientAmountKrw !== undefined && input.clientAmountKrw !== b.totalKrw) {
       await audit(tx, actor, 'payment.amount_mismatch', 'booking', b.id, { client: input.clientAmountKrw, server: b.totalKrw });
       throw new AppError('PAYMENT_FAILED', '결제 금액이 일치하지 않습니다. 견적을 다시 확인해 주세요.');
@@ -63,7 +66,7 @@ export async function confirmPayment(paymentId: string, opts: { access?: Custome
         return { payment: { ...p, status: 'FAILED' as const }, booking: null, failed: true };
       }
       const [up] = await tx.update(payments).set({ status: 'CONFIRMED', confirmedAt: now(), raw: r.raw }).where(eq(payments.id, p.id)).returning();
-      const booking = await confirmBookingInTx(tx, p.bookingId, actor);
+      const booking = await confirmBookingInTx(tx, p.bookingId, actor, p.id);
       await notify(tx, 'PAYMENT_CONFIRMED', { shipmentId: booking.shipmentId, bookingId: booking.id, vars: { amount: p.amountKrw.toLocaleString('ko-KR') } });
       await analytics.track('payment_confirmed', { shipmentId: booking.shipmentId, userId: actor.userId, properties: { amountKrw: p.amountKrw } }, tx);
       await audit(tx, actor, 'payment.confirm', 'payment', p.id, { amountKrw: p.amountKrw });

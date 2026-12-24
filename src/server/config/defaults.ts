@@ -42,6 +42,13 @@ export const DEFAULT_SETTINGS = {
     quoteValidityMinutes: 30,
     bookingTokenTtlDays: 30,
     defaultSlotCapacityUnits: 12,
+    /** 기사 운행 확정 후 고객 결제 기한(시간). 배송일 0시를 넘지 않는다 */
+    paymentWindowHours: 24,
+  },
+  /** 기사 정산 (결제대금 지급 시각·비율). 플랫폼 수수료는 사업 결정 전까지 0 → 전액 기사 지급 (가정값) */
+  payout: {
+    payoutTime: '17:00',
+    driverShareRate: 1,
   },
   /** delivery_capacity_unit 가이드 가중치 (상품 등록 시 기본값 제안용, 가정값) */
   capacity_unit_guide: { 소형의자: 1, 매트리스: 2, 소파: 3, 대형장롱: 5 } as Record<string, number>,
@@ -99,7 +106,9 @@ export type SettingsShape = {
     quoteValidityMinutes: number;
     bookingTokenTtlDays: number;
     defaultSlotCapacityUnits: number;
+    paymentWindowHours: number;
   };
+  payout: { payoutTime: string; driverShareRate: number };
   capacity_unit_guide: Record<string, number>;
   routing: { avgUrbanSpeedKmh: number; detourFactor: number; baseStopMinutes: number; stairsMinutesPerFloor: number };
   cancellation_policy: {
@@ -130,6 +139,7 @@ export const SETTING_DESCRIPTIONS: Record<SettingKey, string> = {
   time_windows: '고객 선택 가능 배송 시간대 (가정값)',
   service_area: '서비스 가능 구와 배송 권역 매핑',
   booking: '예약/홀드/버퍼 정책 (가정값)',
+  payout: '기사 정산 지급 시각과 지급 비율 (가정값, 수수료 미정)',
   capacity_unit_guide: 'delivery_capacity_unit 가이드 가중치 (가정값)',
   routing: '경로 계산 가정값 (속도, 보정계수, 작업시간)',
   cancellation_policy: '단계별 취소 정책 (정책 미확정)',

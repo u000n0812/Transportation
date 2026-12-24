@@ -11,7 +11,8 @@ import { assignShipmentToTeam, planRoutes, setStopLocked } from '@/server/module
 import { arriveStop, completeStop, failStop, getDriverRoutes, startRoute } from '@/server/modules/driver/driver.service';
 import { getBookingContext, listAvailableSlots } from '@/server/modules/booking/booking.service';
 import { AppError } from '@/server/lib/errors';
-import { loginAs, makeBookableShipment, uniq, type Session } from './helpers';
+import { confirmTrip } from '@/server/modules/trips/trip.service';
+import { driverConfirm, loginAs, makeBookableShipment, uniq, type Session } from './helpers';
 
 let merchant: Session;
 let admin: Session;
@@ -36,6 +37,7 @@ async function bookConfirmed(window = '09:00') {
   const hold = await createHold(access, null, slot.id);
   const quote = await createQuote(access, null, slot.id);
   const b = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
+  await driverConfirm(admin, b.id);
   const p = await createPayment(access, null, { bookingId: b.id, idempotencyKey: 'dd-' + b.id });
   await confirmPayment(p.id, { access });
   return { ...o, slot, bookingId: b.id };
@@ -142,8 +144,16 @@ describe('배차 → 기사 배송 완료/실패', () => {
 });
 
 describe('귀로 집하 (빈 차 복귀 방지)', () => {
-  it('판매사 집하 요청 → 같은 날 그 지역 배송 차량의 귀로에 결합 → 기사 집하 완료', async () => {
-    const d = await bookConfirmed();
+  it('판매사 집하 요청 → 기사가 왕복(귀로 집하)으로 운행 확정 → 기사 집하 완료', async () => {
+    // 다른 테스트가 출발시킨 날짜와 겹치지 않도록 가장 먼 09:00 시간대 사용
+    const base = await makeBookableShipment(merchant, admin);
+    const access = { token: base.bookingToken };
+    const list = await listAvailableSlots(access, null);
+    const slot = list.slots.filter((s) => s.fits && s.windowStart === '09:00').at(-1)!;
+    const hold = await createHold(access, null, slot.id);
+    const quote = await createQuote(access, null, slot.id);
+    const bk = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
+    const d = { slot, bookingId: bk.id };
     // 아직 거점에 입고되지 않은 다른 주문: 판매사 출고지(해운대구)에서 집하
     const o = await createOrder(merchant.actor, {
       merchantOrderNo: uniq('PU'),
@@ -162,10 +172,11 @@ describe('귀로 집하 (빈 차 복귀 방지)', () => {
     const req = await requestPickup(merchant.actor, o.shipmentId, { pickupDate: d.slot.date, windowStart: '09:00', windowEnd: '18:00', roadAddress: '부산광역시 해운대구 출고로 7', detailAddress: '물류창고 2동' });
     expect(req.district).toBe('해운대구');
 
-    const res = await planRoutes(admin.actor, d.slot.date, 'plan');
+    const res = await confirmTrip(admin.actor, { date: d.slot.date, zone: bk.zone, direction: 'ROUND_TRIP', bookingIds: [bk.id], driverId: driver.user.driverId! });
+    expect(res.pickupsAdded).toBeGreaterThanOrEqual(1);
+    const p0 = await createPayment(access, null, { bookingId: bk.id, idempotencyKey: 'pu-' + bk.id });
+    await confirmPayment(p0.id, { access });
     const [stop] = await getDb().select().from(routeStops).where(eq(routeStops.pickupId, req.id));
-    expect(res.unassigned.find((u) => u.deliveryId === req.id)).toBeUndefined();
-    expect(res.pickupsPlaced).toBeGreaterThanOrEqual(1);
     if (!stop) throw new Error('집하 stop 이 생성되지 않음');
     expect(stop.kind).toBe('PICKUP');
     expect(stop.bookingId).toBeNull();

@@ -10,6 +10,7 @@ export default async function DriverLayout({ children }: { children: React.React
       user={user}
       nav={[
         ['/driver', '오늘 배송'],
+        ['/driver/board', '운행 일정 보드'],
         ['/driver/location', '위치 공유 설정'],
       ]}
     >

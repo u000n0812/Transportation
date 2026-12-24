@@ -89,3 +89,9 @@ export async function userIdOf(email: string) {
   const [u] = await getDb().select().from(users).where(eq(users.email, email));
   return u!.id;
 }
+
+/** 기사 확정 (테스트: 운영자 대리 확정 → 해당 날짜 첫 가능 팀) */
+export async function driverConfirm(admin: Session, bookingId: string) {
+  const { confirmRequestByOps } = await import('@/server/modules/trips/trip.service');
+  return confirmRequestByOps(admin.actor, bookingId);
+}

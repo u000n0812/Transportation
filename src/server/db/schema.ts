@@ -600,6 +600,12 @@ export const bookings = pgTable(
     cancelFeeKrw: integer('cancel_fee_krw'),
     cancelledAt: ts('cancelled_at'),
     confirmedAt: ts('confirmed_at'),
+    /**
+     * 기사 운행 확정 시각. null 이면 "기사 확정 대기"(결제 불가).
+     * 확정되는 순간 차량·기사·재고가 이 예약에 묶이고, 고객은 payment_due_at 까지 결제해야 한다.
+     */
+    driverConfirmedAt: ts('driver_confirmed_at'),
+    paymentDueAt: ts('payment_due_at'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -732,6 +738,10 @@ export const routes = pgTable(
     plannedDurationMin: integer('planned_duration_min').notNull().default(0),
     /** 계획상 빈 차(적재 0)로 달린 거리. 귀로 집하로 줄이는 것이 목표 */
     plannedEmptyKm: doublePrecision('planned_empty_km').notNull().default(0),
+    /** 기사가 직접 확정한 운행: ONE_WAY(가는 길 배송만) | ROUND_TRIP(돌아오는 길 귀로 집하 포함) */
+    tripDirection: text('trip_direction'),
+    tripZone: text('trip_zone'),
+    driverConfirmedAt: ts('driver_confirmed_at'),
     /** 같은 배송만 하고 귀로 집하가 없었다면의 공차 km (절감 효과 비교 기준) */
     baselineEmptyKm: doublePrecision('baseline_empty_km').notNull().default(0),
     actualStartedAt: ts('actual_started_at'),
@@ -1032,6 +1042,38 @@ export const inboundPickups = pgTable(
     index('inbound_pickups_date_idx').on(t.pickupDate, t.status),
     uniqueIndex('inbound_pickups_one_open_uq').on(t.shipmentId).where(sql`status IN ('REQUESTED','PICKED_UP')`),
   ],
+);
+
+/**
+ * 기사 정산: 고객 결제 완료 시 생성, 배송일 17:00(KST)에 지급(job).
+ * 배송 완료가 확인되지 않으면 ON_HOLD 로 두고 운영자가 확인한다.
+ */
+export const driverPayouts = pgTable(
+  'driver_payouts',
+  {
+    id: id(),
+    bookingId: uuid('booking_id')
+      .notNull()
+      .references(() => bookings.id),
+    paymentId: uuid('payment_id')
+      .notNull()
+      .references(() => payments.id),
+    routeId: uuid('route_id')
+      .notNull()
+      .references(() => routes.id),
+    driverId: uuid('driver_id')
+      .notNull()
+      .references(() => drivers.id),
+    amountKrw: integer('amount_krw').notNull(),
+    payoutAt: ts('payout_at').notNull(),
+    /** SCHEDULED | PAID | ON_HOLD | CANCELLED */
+    status: text('status').notNull().default('SCHEDULED'),
+    holdReason: text('hold_reason'),
+    providerRef: text('provider_ref'),
+    paidAt: ts('paid_at'),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex('driver_payouts_booking_uq').on(t.bookingId), index('driver_payouts_due_idx').on(t.status, t.payoutAt)],
 );
 
 export type ShipmentStatus = (typeof shipmentStatusEnum.enumValues)[number];

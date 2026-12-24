@@ -27,7 +27,30 @@ type Ctx = {
   items: Array<{ name: string; quantity: number; widthCm: number; depthCm: number; heightCm: number; weightKg: number; requiresInstallation: boolean }>;
   address: null | { postalCode: string | null; roadAddress: string; detailAddress: string | null; entranceInfo: string | null; recipientName: string | null; recipientPhone: string | null; district: string | null; serviceable: boolean };
   bookability: { bookable: boolean; earliestDate: string | null; provisional: boolean; reason: string };
-  booking: null | { id: string; code: string; status: string; deliveryDate: string; windowStart: string; windowEnd: string; totalKrw: number; provisional: boolean; needsReschedule: boolean; quoteSnapshot: Quote };
+  booking: null | {
+    id: string;
+    code: string;
+    status: string;
+    deliveryDate: string;
+    windowStart: string;
+    windowEnd: string;
+    totalKrw: number;
+    provisional: boolean;
+    needsReschedule: boolean;
+    quoteSnapshot: Quote;
+    driverConfirmedAt: string | null;
+    paymentDueAt: string | null;
+  };
+  assurance: null | {
+    driverConfirmedAt: string;
+    paymentDueAt: string | null;
+    driverName: string;
+    vehicleName: string;
+    crew: number;
+    requiredWorkers: number;
+    plannedArrivalAt: string | null;
+    inventory: string;
+  };
   payment: null | { id: string; status: string; amountKrw: number };
   history: Array<{ status: string; at: string; reason: string | null }>;
   delivery: null | { plannedArrivalAt: string | null; actualArrivalAt: string | null; status: string; routeStatus: string; driverName: string; stopsAhead: number | null };
@@ -137,7 +160,9 @@ export function BookingFlow({ access, initialOpen = false }: { access: Access; i
   if (!ctx) return <div className="card text-sm text-slate-500">불러오는 중…</div>;
 
   const activeBooking = ctx.booking && ['CONFIRMED', 'COMPLETED'].includes(ctx.booking.status) ? ctx.booking : null;
-  const showFlow = (!activeBooking && ctx.bookability.bookable) || editing;
+  // 예약 신청 후 결제 전 (기사 확정 대기 / 기사 확정 후 결제 대기)
+  const pendingRequest = ctx.booking?.status === 'PENDING_PAYMENT' ? ctx.booking : null;
+  const showFlow = (!activeBooking && !pendingRequest && ctx.bookability.bookable) || editing;
 
   return (
     <div className="space-y-4">
@@ -181,7 +206,19 @@ export function BookingFlow({ access, initialOpen = false }: { access: Access; i
         />
       )}
 
-      {!activeBooking && !ctx.bookability.bookable && (
+      {pendingRequest && !editing && (
+        <BookingRequest
+          ctx={ctx}
+          access={access}
+          onChanged={load}
+          onChangeDate={() => {
+            setEditing(true);
+            setStep('slots');
+          }}
+        />
+      )}
+
+      {!activeBooking && !pendingRequest && !ctx.bookability.bookable && (
         <section className="card" data-testid="not-bookable">
           <h3 className="font-semibold">아직 배송 예약을 할 수 없습니다</h3>
           <p className="mt-1 text-sm text-slate-600">{ctx.bookability.reason}</p>
@@ -225,8 +262,8 @@ function Stepper({ step }: { step: string }) {
     ['address', '주소'],
     ['site', '현장조건'],
     ['slots', '날짜·시간'],
-    ['quote', '견적'],
-    ['pay', '결제'],
+    ['quote', '견적·신청'],
+    ['pay', '기사 확정·결제'],
   ];
   const idx = steps.findIndex(([k]) => k === step);
   return (
@@ -403,12 +440,9 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
   const [desired, setDesired] = useState('');
   const [hold, setHold] = useState<{ holdId: string; expiresAt: string; slot: { id: string; date: string; windowStart: string; windowEnd: string } } | null>(null);
   const [quote, setQuote] = useState<Quote | null>(null);
-  const [booking, setBooking] = useState<{ id: string; code: string; totalKrw: number; status: string } | null>(null);
-  const [payment, setPayment] = useState<{ id: string } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const [idemKey] = useState(newIdemKey);
 
   const applySlots = useCallback((r: Awaited<ReturnType<typeof fetchSlots>>) => {
     if (!r.ok) return setErr(errorText(r));
@@ -478,49 +512,10 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
       setBusy(false);
       return setErr(errorText(b));
     }
-    setBooking(b.data);
-    if (b.data.status === 'CONFIRMED') {
-      setBusy(false);
-      return onDone();
-    }
-    const p = await api<{ id: string }>('/api/payments/create', { body: { access, bookingId: b.data.id, idempotencyKey: idemKey, amountKrw: quote.totalKrw } });
     setBusy(false);
-    if (!p.ok) return setErr(errorText(p));
-    setPayment(p.data);
-    onStep('pay');
-  }
-
-  async function pay(simulateFailure: boolean) {
-    if (!payment) return;
-    setBusy(true);
-    setErr(null);
-    const r = await api('/api/payments/confirm', { body: { access, paymentId: payment.id, simulateFailure } });
-    setBusy(false);
-    if (!r.ok) return setErr(errorText(r));
+    // 결제는 기사가 운행(차량·인원·재고)을 확정한 뒤에 진행한다
     onDone();
   }
-
-  if (payment && booking)
-    return (
-      <section className="card space-y-3" data-testid="mock-payment">
-        <h3 className="font-semibold">결제 (모의 결제 · MOCK)</h3>
-        <p className="text-sm">
-          결제 금액 <b>{krw(booking.totalKrw)}</b> — 금액은 서버에서 재계산된 값입니다.
-        </p>
-        <p className="text-xs text-slate-500">실제 PG 가 연결되지 않은 개발 모드입니다. 실제 결제가 발생하지 않습니다.</p>
-        {err && (
-          <p role="alert" className="text-sm text-rose-600">
-            {err}
-          </p>
-        )}
-        <button className="btn-primary w-full" disabled={busy} onClick={() => pay(false)} data-testid="pay-confirm">
-          모의 결제 승인
-        </button>
-        <button className="btn-secondary w-full" disabled={busy} onClick={() => pay(true)}>
-          결제 실패 시뮬레이션
-        </button>
-      </section>
-    );
 
   if (quote && hold)
     return (
@@ -575,6 +570,11 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
             <li key={a}>{a}</li>
           ))}
         </ul>
+        {mode === 'book' && (
+          <p className="rounded-md bg-blue-50 px-2 py-1 text-xs text-blue-800" data-testid="pay-after-driver">
+            지금은 결제하지 않습니다. 기사가 이 날짜의 운행을 확정하면(차량·인원·거점 재고 확정) 알림을 보내드리고, 그때부터 24시간 안에 결제하시면 날짜가 바뀌지 않고 확정됩니다.
+          </p>
+        )}
         <p className="text-xs text-slate-500">
           변경/취소: {ctx.cancellation.note}. 배송 출발 이후에는 취소할 수 없습니다.
         </p>
@@ -596,7 +596,7 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
             다른 시간 선택
           </button>
           <button className="btn-primary flex-1" disabled={busy || holdLeft === 0} onClick={book} data-testid="book-submit">
-            {mode === 'reschedule' ? '이 시간으로 변경' : '예약하고 결제하기'}
+            {mode === 'reschedule' ? '이 시간으로 변경' : '이 날짜로 예약 신청'}
           </button>
         </div>
       </section>
@@ -699,11 +699,112 @@ function SlotQuotePay({ access, ctx, mode, onStep, onBack, onDone }: { access: A
   );
 }
 
+function BookingRequest({ ctx, access, onChanged, onChangeDate }: { ctx: Ctx; access: Access; onChanged: () => void; onChangeDate: () => void }) {
+  const b = ctx.booking!;
+  const a = ctx.assurance;
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [idemKey] = useState(newIdemKey);
+  const [mountedAt] = useState(() => Date.now());
+  const expired = Boolean(b.paymentDueAt && new Date(b.paymentDueAt).getTime() < mountedAt);
+
+  async function pay(simulateFailure: boolean) {
+    setBusy(true);
+    setErr(null);
+    const p = await api<{ id: string }>('/api/payments/create', { body: { access, bookingId: b.id, idempotencyKey: idemKey, amountKrw: b.totalKrw } });
+    if (!p.ok) {
+      setBusy(false);
+      return setErr(errorText(p));
+    }
+    const r = await api('/api/payments/confirm', { body: { access, paymentId: p.data.id, simulateFailure } });
+    setBusy(false);
+    if (!r.ok) return setErr(errorText(r));
+    onChanged();
+  }
+
+  async function cancel() {
+    if (!window.confirm('예약 신청을 취소할까요?')) return;
+    const r = await api(`/api/customer/bookings/${b.id}/cancel`, { body: { access, reason: '고객 요청' } });
+    if (!r.ok) return setErr(errorText(r));
+    onChanged();
+  }
+
+  return (
+    <section className="card space-y-3" data-testid={a ? 'driver-confirmed' : 'awaiting-driver'}>
+      <h3 className="font-semibold">{a ? '기사·차량 확정 — 결제하시면 이 일정으로 확정됩니다' : '예약 신청 완료 — 기사 확정 대기'}</h3>
+      <dl className="grid grid-cols-3 gap-y-1 text-sm">
+        <dt className="text-slate-500">신청번호</dt>
+        <dd className="col-span-2 font-mono" data-testid="booking-code">
+          {b.code}
+        </dd>
+        <dt className="text-slate-500">받는 날</dt>
+        <dd className="col-span-2">
+          <b>{fmtDate(b.deliveryDate)}</b> {b.windowStart}~{b.windowEnd}
+        </dd>
+        <dt className="text-slate-500">금액</dt>
+        <dd className="col-span-2">{krw(b.totalKrw)}</dd>
+      </dl>
+      {!a && (
+        <p className="rounded-md bg-slate-50 px-2 py-1 text-xs text-slate-600">
+          이 날짜의 시간대 용량은 고객님 몫으로 잡아 두었습니다. 기사가 출발 전에 운행을 확정하면 차량·인원·재고 확정 내역과 함께 결제 안내를 보내드립니다. 아직 결제되지 않았습니다.
+        </p>
+      )}
+      {a && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-2 text-sm" data-testid="assurance">
+          <p className="mb-1 font-semibold text-emerald-800">결제 전 확정된 내용</p>
+          <ul className="space-y-0.5 text-emerald-900">
+            <li>차량: {a.vehicleName}</li>
+            <li>
+              기사: {a.driverName} · 작업 인원 {a.crew}명 (필요 {a.requiredWorkers}명)
+            </li>
+            <li>재고: {a.inventory}</li>
+            <li>예상 도착: {a.plannedArrivalAt ? fmtTime(a.plannedArrivalAt) : '-'}</li>
+            <li>
+              결제 기한: <b data-testid="payment-due">{a.paymentDueAt ? new Date(a.paymentDueAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '-'}</b>
+            </li>
+          </ul>
+          <p className="mt-1 text-xs text-emerald-800">결제 후에는 회사 사정으로 날짜를 바꾸지 않습니다. 불가피한 운영 사유가 생기면 전액 환불 또는 고객님이 고른 날짜로 재예약합니다.</p>
+        </div>
+      )}
+      {err && (
+        <p role="alert" className="text-sm text-rose-600">
+          {err}
+        </p>
+      )}
+      {a && !expired && (
+        <div className="space-y-2" data-testid="mock-payment">
+          <button className="btn-primary w-full" disabled={busy} onClick={() => pay(false)} data-testid="pay-confirm">
+            {krw(b.totalKrw)} 결제 (모의 결제 · MOCK)
+          </button>
+          <button className="btn-secondary w-full" disabled={busy} onClick={() => pay(true)}>
+            결제 실패 시뮬레이션
+          </button>
+          <p className="text-xs text-slate-500">실제 PG 가 연결되지 않은 개발 모드입니다. 금액은 서버에서 재계산된 값입니다.</p>
+        </div>
+      )}
+      {expired && <p className="text-sm text-rose-600">결제 기한이 지났습니다. 잠시 후 신청이 취소되며 다시 날짜를 고르실 수 있습니다.</p>}
+      <div className="flex gap-2">
+        {!a && (
+          <button className="btn-secondary flex-1" onClick={onChangeDate}>
+            날짜 다시 고르기
+          </button>
+        )}
+        <button className="btn-danger flex-1" onClick={cancel}>
+          신청 취소
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; access: Access; onChanged: () => void; onReschedule: () => void }) {
   const b = ctx.booking!;
   const [err, setErr] = useState<string | null>(null);
   const delivered = ['DELIVERED', 'CLAIM_OPEN', 'CLAIM_RESOLVED'].includes(ctx.shipment.status);
-  const canChange = b.status === 'CONFIRMED' && ctx.cancellation.stage === 'AFTER_BOOKING';
+  // 기사·차량이 확정된 예약은 날짜를 바꾸지 않는다 (취소·환불만 가능)
+  const canReschedule = b.status === 'CONFIRMED' && !b.driverConfirmedAt && ctx.cancellation.stage === 'AFTER_BOOKING';
+  const canCancel = b.status === 'CONFIRMED' && ['AFTER_BOOKING', 'AFTER_ALLOCATION'].includes(ctx.cancellation.stage) && ctx.cancellation.policy.allowed;
+  const canChange = canReschedule || canCancel;
   return (
     <>
       <section className="card space-y-2" data-testid="booking-confirmed">
@@ -726,6 +827,7 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
           <dt className="text-slate-500">결제금액</dt>
           <dd className="col-span-2">{krw(b.totalKrw)}</dd>
         </dl>
+        {b.driverConfirmedAt && <p className="rounded-md bg-emerald-50 px-2 py-1 text-xs text-emerald-800" data-testid="date-locked">차량·기사·재고가 확정된 일정입니다. 회사 사정으로 날짜를 바꾸지 않습니다.</p>}
         {b.provisional && <p className="text-xs text-blue-700">입고 전 예약입니다. 입고가 지연되면 일정 조정을 안내드립니다.</p>}
         {b.needsReschedule && <p className="rounded-md bg-rose-50 px-2 py-1 text-xs text-rose-700">입고 일정 변경으로 배송일 조정이 필요합니다. 일정 변경을 진행해 주세요.</p>}
         <p className="text-xs text-slate-500">취소/변경 정책: {ctx.cancellation.note}</p>
@@ -736,9 +838,11 @@ function BookingSummary({ ctx, access, onChanged, onReschedule }: { ctx: Ctx; ac
         )}
         {canChange && (
           <div className="flex gap-2">
-            <button className="btn-secondary flex-1" onClick={onReschedule}>
-              일정 변경
-            </button>
+            {canReschedule && (
+              <button className="btn-secondary flex-1" onClick={onReschedule}>
+                일정 변경
+              </button>
+            )}
             <button
               className="btn-danger flex-1"
               onClick={async () => {

@@ -17,6 +17,7 @@ let bookingUrl = '';
 let shipmentCode = '';
 let shipmentPath = '';
 let bookingDate = '';
+let bookingCode = '';
 
 test('1. 판매사: 주문 등록 → 예약 링크 발급', async ({ page }) => {
   await login(page, 'merchant@example.test');
@@ -47,7 +48,7 @@ test('2. 운영자: 거점 도착 → 검수 정상(보관) → 예약 가능', 
   await expect(page.getByTestId('detail-status')).toContainText('예약 가능');
 });
 
-test('3. 고객: 예약 링크 → 현장조건 → 시간대 → 견적 → 결제 실패 후 재시도 성공', async ({ page }) => {
+test('3. 고객: 예약 링크 → 현장조건 → 받고 싶은 날 → 시간대 → 견적 → 예약 신청 (결제는 기사 확정 후)', async ({ page }) => {
   await page.context().clearCookies();
   await page.goto(bookingUrl.replace(/^https?:\/\/[^/]+/, ''));
   await expect(page.getByText(`배송번호 ${shipmentCode}`)).toBeVisible();
@@ -66,36 +67,54 @@ test('3. 고객: 예약 링크 → 현장조건 → 시간대 → 견적 → 결
   await slot.click();
   await expect(page.getByTestId('quote')).toBeVisible();
   await expect(page.getByTestId('quote-total')).toContainText('원');
+  await expect(page.getByTestId('pay-after-driver')).toBeVisible();
   await page.getByTestId('book-submit').click();
-  await expect(page.getByTestId('mock-payment')).toBeVisible();
+  // 결제 없이 신청 완료 → 기사 확정 대기
+  await expect(page.getByTestId('awaiting-driver')).toBeVisible();
+  await expect(page.getByTestId('mock-payment')).toHaveCount(0);
+  bookingCode = (await page.getByTestId('booking-code').innerText()).trim();
+});
+
+test('4. 기사: 운행 일정 보드에서 출발 전 요청 확인 → 경로 미리보기 → 운행 확정', async ({ page }) => {
+  await login(page, 'admin@example.test');
+  await page.goto(shipmentPath);
+  const booking = await page.getByTestId('detail-booking').innerText();
+  bookingDate = booking.match(/\d{4}-\d{2}-\d{2}/)![0];
+  await login(page, 'driver@example.test');
+  await page.goto(`/driver/board?date=${bookingDate}`);
+  await expect(page.getByTestId('trip-team')).toBeVisible();
+  await page.getByTestId('zone-EAST').click();
+  const req = page.getByLabel(`${bookingCode} 선택`);
+  await expect(req).toBeEnabled();
+  await req.check();
+  await page.getByTestId('trip-preview-btn').click();
+  await expect(page.getByTestId('trip-preview')).toContainText('예상 수입');
+  await page.getByTestId('trip-confirm-btn').click();
+  await expect(page.getByTestId('trip-confirmed')).toBeVisible();
+  await expect(page.getByTestId('my-trip')).toContainText('고객 결제 대기');
+});
+
+test('5. 고객: 확정된 차량·기사·재고 확인 → 결제 실패 후 재시도 성공 → 날짜 고정', async ({ page }) => {
+  await page.context().clearCookies();
+  await page.goto(bookingUrl.replace(/^https?:\/\/[^/]+/, ''));
+  await expect(page.getByTestId('driver-confirmed')).toBeVisible();
+  await expect(page.getByTestId('assurance')).toContainText('차량');
+  await expect(page.getByTestId('assurance')).toContainText('거점 입고·검수 완료');
+  await expect(page.getByTestId('payment-due')).not.toHaveText('-');
   // 실패 경로: 결제 실패 시뮬레이션
   await page.getByRole('button', { name: '결제 실패 시뮬레이션' }).click();
   await expect(page.locator('[role=alert]:not(#__next-route-announcer__)')).toContainText('결제가 승인되지 않았습니다');
   // 재시도 → 성공
   await page.getByTestId('pay-confirm').click();
   await expect(page.getByTestId('booking-confirmed')).toBeVisible();
-  await expect(page.getByTestId('shipment-status')).toContainText('예약 완료');
+  await expect(page.getByTestId('shipment-status')).toContainText('기사 배정');
+  await expect(page.getByTestId('date-locked')).toBeVisible();
+  await expect(page.getByRole('button', { name: '일정 변경' })).toHaveCount(0);
   const text = await page.getByTestId('booking-confirmed').innerText();
-  const m = text.match(/(\d{1,2})\/(\d{1,2})\(/);
-  expect(m).not.toBeNull();
+  expect(text).toMatch(/(\d{1,2})\/(\d{1,2})\(/);
 });
 
-test('4. 운영자: 배차 보드에서 팀 A 에 수동 배정', async ({ page }) => {
-  await login(page, 'admin@example.test');
-  await page.goto(shipmentPath);
-  const booking = await page.getByTestId('detail-booking').innerText();
-  bookingDate = booking.match(/\d{4}-\d{2}-\d{2}/)![0];
-  await page.goto(`/admin/dispatch?date=${bookingDate}`);
-  const card = page.getByTestId('unassigned').locator('li', { hasText: shipmentCode });
-  await expect(card).toBeVisible();
-  const select = card.getByLabel('배정 팀');
-  const value = await select.locator('option', { hasText: '팀 A' }).getAttribute('value');
-  await select.selectOption(value!);
-  await card.getByRole('button', { name: '배정', exact: true }).click();
-  await expect(page.getByTestId('team-팀 A')).toContainText(shipmentCode);
-});
-
-test('5. 기사: 배송 시작 → 도착 → 사진/수령확인 → 완료', async ({ page }) => {
+test('6. 기사: 배송 시작 → 도착 → 사진/수령확인 → 완료', async ({ page }) => {
   await login(page, 'driver@example.test');
   page.on('dialog', (d) => d.accept());
   await page.goto(`/driver?date=${bookingDate}`);
@@ -112,7 +131,7 @@ test('5. 기사: 배송 시작 → 도착 → 사진/수령확인 → 완료', a
   await expect(stop.getByTestId('stop-status')).toHaveText('완료');
 });
 
-test('6. 고객/판매사: 배송 완료 확인', async ({ page }) => {
+test('7. 고객/판매사: 배송 완료 확인', async ({ page }) => {
   await page.context().clearCookies();
   await page.goto(bookingUrl.replace(/^https?:\/\/[^/]+/, ''));
   await expect(page.getByTestId('shipment-status')).toContainText('배송 완료');

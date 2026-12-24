@@ -35,6 +35,8 @@ import { createBooking, createHold, createQuote, saveSiteConditions } from '../m
 import { confirmPayment, createPayment } from '../modules/payments/payment.service';
 import { inspectShipment, markArrived } from '../modules/inbound/inbound.service';
 import { planRoutes } from '../modules/dispatch/dispatch.service';
+import { confirmRequestByOps } from '../modules/trips/trip.service';
+import { runPayoutsJob } from '../modules/payouts/payout.service';
 import { requestPickup } from '../modules/inbound/pickup.service';
 import { arriveStop, completeStop, failStop, startInstall, startRoute } from '../modules/driver/driver.service';
 import { createClaim } from '../modules/claims/claim.service';
@@ -131,7 +133,11 @@ async function ensureUser(email: string, role: (typeof users.$inferInsert)['role
 }
 
 /** 고객 예약 플로우 전체 (현장조건 → 시간대 홀드 → 견적 → 예약 → mock 결제) */
-async function customerBooks(token: string, date: string, windowStart: string, site: SiteConditions) {
+/**
+ * 고객 예약 신청 → (기사 확정) → (결제).
+ * mode: 'paid' 기사 확정 + 결제 완료 / 'driver' 기사 확정까지 (결제 대기) / 'request' 신청만 (기사 확정 대기)
+ */
+async function customerBooks(token: string, date: string, windowStart: string, site: SiteConditions, mode: 'paid' | 'driver' | 'request' = 'paid') {
   const access = { token };
   await saveSiteConditions(access, null, site);
   const db = getDb();
@@ -141,7 +147,10 @@ async function customerBooks(token: string, date: string, windowStart: string, s
   const hold = await createHold(access, null, slot.id);
   const quote = await createQuote(access, null, slot.id);
   const booking = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
-  if (booking.status === 'PENDING_PAYMENT') {
+  if (mode === 'request') return booking;
+  // 기사 확정 (seed 는 운영자 대리 확정으로 첫 가능 팀에 배정)
+  await confirmRequestByOps({ userId: null, role: 'ROLE_ADMIN' }, booking.id);
+  if (mode === 'paid') {
     const p = await createPayment(access, null, { bookingId: booking.id, idempotencyKey: `seed-${booking.id}`, clientAmountKrw: booking.totalKrw });
     await confirmPayment(p.id, { access });
   }
@@ -315,6 +324,8 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
     }
     const delivered = await db.select({ id: shipments.id }).from(shipments).where(eq(shipments.status, 'DELIVERED'));
     if (delivered[0]) await createClaim(admin, { shipmentId: delivered[0].id, claimType: 'INSTALLATION_DAMAGE', description: '설치 중 벽면 긁힘 신고 (샘플)', damageStage: 'INSTALLATION', photoFileIds: [], mockPhoto: true });
+    // 지난 배송의 기사 정산 (배송일 17시 경과 → 완료 건 지급, 실패 건 보류)
+    await runPayoutsJob();
     log('history ready');
 
     // ---------------- 2) 오늘 배송 6건 (보관 → 예약 → 배차 PLANNED)
@@ -342,7 +353,8 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
       at(addDays(today, -1), '14:00');
       await receive(o.shipmentId);
       setClock(null);
-      await customerBooks(o.bookingToken, date, windows[(i + 1) % 4]!, SITE_EASY);
+      // 내일: 1건 결제 완료, 2건은 기사 확정 대기(기사 운행 일정 보드 데모) / 모레: 기사 확정 후 결제 대기
+      await customerBooks(o.bookingToken, date, windows[(i + 1) % 4]!, SITE_EASY, i === 0 ? 'paid' : i % 2 === 0 ? 'request' : 'driver');
     }
     await planRoutes(admin, addDays(today, 1), 'plan');
     log('upcoming bookings ready');
@@ -362,7 +374,7 @@ export async function seed(opts: { log?: (m: string) => void } = {}): Promise<vo
     const inb1 = await order(1, [['MAT-K', 1]], 3, addDays(today, 2), 'HIGH', DEMO_CUSTOMER_PHONE, DEMO_TOKENS[2]);
     void inb1;
     const inb2 = await order(0, [['SOFA-3P', 1]], 5, addDays(today, 3), 'MEDIUM');
-    await customerBooks(inb2.bookingToken, addDays(today, 6), '12:00', SITE_EASY);
+    await customerBooks(inb2.bookingToken, addDays(today, 6), '12:00', SITE_EASY, 'request');
     const pu = await order(2, [['CABINET-3', 2]], 6, addDays(today, 1), 'HIGH');
     // 귀로 집하 샘플: 내일 판매사 출고지(해운대구)에서 배송 차량이 돌아오는 길에 싣고 거점 입고
     await requestPickup(admin, pu.shipmentId, { pickupDate: addDays(today, 1), windowStart: '12:00', windowEnd: '18:00', roadAddress: '부산광역시 해운대구 센텀중앙로 1 (샘플 출고지)', detailAddress: '샘플 창고 1층' });

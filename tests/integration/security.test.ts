@@ -14,7 +14,7 @@ import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { POST as adminPlan } from '@/app/api/admin/routes/plan/route';
 import { GET as publicAvailability } from '@/app/api/public/availability/route';
 import { POST as merchantPickup } from '@/app/api/merchant/shipments/[id]/pickup/route';
-import { call, loginAs, makeBookableShipment, type Session } from './helpers';
+import { call, loginAs, makeBookableShipment, type Session, driverConfirm } from './helpers';
 import { createBooking, createHold, createQuote } from '@/server/modules/booking/booking.service';
 import { firstFittingSlot } from './helpers';
 
@@ -122,6 +122,9 @@ describe('입력 검증 / CSRF / 결제 금액', () => {
     const hold = await createHold(access, null, slot.id);
     const quote = await createQuote(access, null, slot.id);
     const b = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
+    // 기사 확정 전에는 결제 자체가 열리지 않는다
+    expect((await call(paymentsCreate, { body: { access, bookingId: b.id, idempotencyKey: 'sec0-' + b.id } })).status).toBe(409);
+    await driverConfirm(admin, b.id);
     const r = await call(paymentsCreate, { body: { access, bookingId: b.id, idempotencyKey: 'sec-' + b.id, amountKrw: 100 } });
     expect(r.status).toBe(402);
     // 다른 shipment 의 토큰으로 이 예약을 결제할 수 없다

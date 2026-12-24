@@ -137,8 +137,15 @@ export async function startRoute(actor: Actor, routeId: string) {
     await tx.update(routes).set({ status: 'IN_PROGRESS', actualStartedAt: now() }).where(eq(routes.id, routeId));
     const all = await tx.select().from(routeStops).where(and(eq(routeStops.routeId, routeId), eq(routeStops.status, 'PENDING'))).orderBy(asc(routeStops.sequence));
     for (const st of all.filter((x) => x.kind === 'PICKUP')) await tx.update(routeStops).set({ locked: true }).where(eq(routeStops.id, st.id));
-    // 상차는 배송 물품만. 귀로 집하 물품은 출고지에서 싣는다
-    const stops = all.filter((x) => x.kind === 'DELIVERY');
+    // 상차는 결제 완료된 배송 물품만. 결제 기한이 지나지 않은 미결제 건은 싣지 않고 운행에서 뺀다
+    const deliveryStops = all.filter((x) => x.kind === 'DELIVERY');
+    const paid = deliveryStops.length
+      ? new Set(
+          (await tx.select({ id: bookings.id }).from(bookings).where(and(inArray(bookings.id, deliveryStops.map((x) => x.bookingId!).filter(Boolean)), eq(bookings.status, 'CONFIRMED')))).map((x) => x.id),
+        )
+      : new Set<string>();
+    for (const st of deliveryStops.filter((x) => !x.bookingId || !paid.has(x.bookingId))) await tx.update(routeStops).set({ status: 'REMOVED' }).where(eq(routeStops.id, st.id));
+    const stops = deliveryStops.filter((x) => x.bookingId && paid.has(x.bookingId));
     for (const st of stops) {
       await transitionShipment(tx, st.shipmentId, 'LOADING', actor, { reason: '상차' });
       await tx.update(inventoryUnits).set({ status: 'LOADED', releasedAt: now() }).where(eq(inventoryUnits.shipmentId, st.shipmentId));

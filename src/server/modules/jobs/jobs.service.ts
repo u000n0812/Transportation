@@ -6,6 +6,8 @@ import { releaseExpiredHolds } from '../capacity/capacity.service';
 import { notify } from '../notifications/notification.service';
 import { purgeOldLocations } from '../driver/driver.service';
 import { logger } from '../../lib/logger';
+import { expireUnpaidBookingsJob } from '../trips/trip.service';
+import { runPayoutsJob } from '../payouts/payout.service';
 
 /**
  * 백그라운드 작업 (MVP: 단순 함수 + `npm run jobs` 1회 실행 / cron 연동).
@@ -35,6 +37,8 @@ export async function runAllJobs() {
   const expired = await expireHoldsJob();
   const dayBefore = await dayBeforeNotificationsJob();
   const purged = await purgeOldLocations();
-  logger.info('jobs done', { expired, dayBefore, purged });
-  return { expired, dayBefore, purged };
+  const unpaidCancelled = await expireUnpaidBookingsJob();
+  const payouts = await runPayoutsJob();
+  logger.info('jobs done', { expired, dayBefore, purged, unpaidCancelled, ...payouts });
+  return { expired, dayBefore, purged, unpaidCancelled, payouts };
 }

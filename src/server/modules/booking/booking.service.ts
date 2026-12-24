@@ -53,6 +53,8 @@ import {
 import { assertShipmentAccess, transitionShipment, type ShipmentRow } from '../shipments/transition.service';
 import { cancellationStage } from '../shipments/state-machine';
 import { notify } from '../notifications/notification.service';
+import { recomputeRouteTimings } from '../dispatch/dispatch.service';
+import { cancelPayoutForBooking, schedulePayout } from '../payouts/payout.service';
 import type { QuoteResult } from '../pricing/pricing-engine';
 
 // ------------------------------------------------------------------ access
@@ -171,6 +173,30 @@ export async function getBookingContext(access: CustomerAccess, user: SessionUse
   const payment = lastBooking ? ((await db.select().from(payments).where(eq(payments.bookingId, lastBooking.id)).orderBy(desc(payments.createdAt)).limit(1))[0] ?? null) : null;
   const policy = await getSetting('cancellation_policy', db);
   const stage = cancellationStage(s.status, Boolean(booking));
+  // 결제 전 확정 정보: 기사가 운행을 확정한 예약에 한해 실제 묶인 차량·기사·인원·재고를 보여준다
+  let assurance = null;
+  if (booking?.driverConfirmedAt) {
+    const [a] = await db
+      .select({ eta: routeStops.plannedArrivalAt, driverName: drivers.name, vehicleName: vehicles.name, assistant: deliveryTeams.assistantDriverId, installer: deliveryTeams.installerDriverId, direction: routes.tripDirection })
+      .from(routeStops)
+      .innerJoin(routes, eq(routes.id, routeStops.routeId))
+      .innerJoin(drivers, eq(drivers.id, routes.driverId))
+      .innerJoin(vehicles, eq(vehicles.id, routes.vehicleId))
+      .innerJoin(deliveryTeams, eq(deliveryTeams.id, routes.teamId))
+      .where(and(eq(routeStops.bookingId, booking.id), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING', 'COMPLETED'])))
+      .limit(1);
+    if (a)
+      assurance = {
+        driverConfirmedAt: booking.driverConfirmedAt,
+        paymentDueAt: booking.paymentDueAt,
+        driverName: a.driverName,
+        vehicleName: a.vehicleName,
+        crew: 1 + (a.assistant ? 1 : 0) + (a.installer ? 1 : 0),
+        requiredWorkers: s.requiredWorkers,
+        plannedArrivalAt: a.eta,
+        inventory: ['BOOKING_AVAILABLE', 'BOOKED', 'ALLOCATED'].includes(s.status) ? '부산 거점 입고·검수 완료, 고객님 상품으로 지정됨' : '확인 중',
+      };
+  }
   return {
     shipment: {
       id: s.id,
@@ -200,6 +226,7 @@ export async function getBookingContext(access: CustomerAccess, user: SessionUse
       : null,
     bookability,
     booking: lastBooking,
+    assurance,
     payment: payment ? { id: payment.id, status: payment.status, amountKrw: payment.amountKrw } : null,
     history: history.map((h) => ({ status: h.newStatus, at: h.createdAt, reason: h.reason })),
     delivery: stop ? { plannedArrivalAt: stop.stop.plannedArrivalAt, actualArrivalAt: stop.stop.actualArrivalAt, status: stop.stop.status, routeStatus: stop.routeStatus, driverName: stop.driverName, stopsAhead } : null,
@@ -379,8 +406,11 @@ export async function createHold(access: CustomerAccess, user: SessionUser | nul
       if (!s.siteConditions) throw new AppError('VALIDATION_ERROR', '현장 조건을 먼저 입력해 주세요.');
       const active = await getActiveBooking(tx, s.id);
       if (active?.status === 'PENDING_PAYMENT') {
-        // 결제 대기 예약이 있으면 새 시간대 선택 시 기존 대기 예약을 정리
-        await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: 'BEFORE_PAYMENT' }).where(eq(bookings.id, active.id));
+        // 기사·차량이 이미 확정된 예약은 날짜를 바꾸지 않는다 (날짜 고정 보장). 바꾸려면 취소 후 재신청
+        if (active.driverConfirmedAt) throw new AppError('CONFLICT', '기사·차량이 확정된 예약은 날짜를 바꿀 수 없습니다. 결제하시거나 예약을 취소한 뒤 다시 신청해 주세요.');
+        // 기사 확정 전 신청은 새 시간대 선택 시 정리하고, 잡아 두었던 용량을 돌려놓는다
+        await releaseBookingCapacity(tx, active);
+        await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: 'BEFORE_DRIVER', updatedAt: now() }).where(eq(bookings.id, active.id));
       }
 
       await releaseExpiredHolds(tx, slotId);
@@ -412,9 +442,10 @@ export async function createHold(access: CustomerAccess, user: SessionUser | nul
 export const CreateBookingSchema = z.object({ holdId: z.string().uuid(), quoteId: z.string().uuid(), expectedTotalKrw: z.number().int().min(0).optional() });
 
 /**
- * 예약 생성 (PENDING_PAYMENT).
- * 서버가 현재 가격 규칙으로 견적을 다시 계산하고, 고객이 본 견적과 다르면 거절한다.
- * 결제 금액이 0원이면 즉시 확정한다.
+ * 예약 신청 (PENDING_PAYMENT + driver_confirmed_at = null → "기사 확정 대기").
+ * - 서버가 현재 가격 규칙으로 견적을 다시 계산하고, 고객이 본 견적과 다르면 거절한다.
+ * - 신청 즉시 시간대 용량을 확보(reserved)해 다른 고객이 같은 용량을 가져가지 못하게 한다.
+ * - 결제는 기사가 운행을 확정한 뒤(trip.service confirmTrip)에만 열린다.
  */
 export async function createBooking(access: CustomerAccess, user: SessionUser | null, input: z.infer<typeof CreateBookingSchema>, ip?: string | null) {
   const db = getDb();
@@ -457,9 +488,10 @@ export async function createBooking(access: CustomerAccess, user: SessionUser | 
         totalKrw: fresh.result.totalKrw,
       })
       .returning();
+    await convertSoftHoldToReserved(tx, hold.slotId, hold.units);
+    await tx.update(bookingHolds).set({ status: 'CONVERTED', releasedAt: now() }).where(eq(bookingHolds.id, hold.id));
     await analytics.track('booking_started', { shipmentId: s.id, userId: user?.id ?? null, properties: { bookingId: b!.id, totalKrw: b!.totalKrw } }, tx);
-    await audit(tx, actor, 'booking.create', 'booking', b!.id, { slotId: slot!.id, totalKrw: b!.totalKrw });
-    if (b!.totalKrw === 0) return confirmBookingInTx(tx, b!.id, actor);
+    await audit(tx, actor, 'booking.create', 'booking', b!.id, { slotId: slot!.id, totalKrw: b!.totalKrw, awaitingDriver: true });
     return b!;
   });
 }
@@ -469,21 +501,29 @@ export async function createBooking(access: CustomerAccess, user: SessionUser | 
  * - 이미 확정이면 그대로 반환 (멱등)
  * - 활성 hold → reserved 전환. hold 가 만료/해제되었으면 직접 조건부 예약 시도, 실패 시 CAPACITY_EXCEEDED
  */
-export async function confirmBookingInTx(tx: Tx, bookingId: string, actor: Actor) {
+export async function confirmBookingInTx(tx: Tx, bookingId: string, actor: Actor, paymentId?: string) {
   const [b] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).for('update');
   if (!b) throw notFound('예약');
   if (b.status === 'CONFIRMED') return b;
   if (b.status !== 'PENDING_PAYMENT') throw new AppError('CONFLICT', `확정할 수 없는 예약 상태입니다: ${b.status}`);
+  if (!b.driverConfirmedAt) throw new AppError('CONFLICT', '기사·차량이 확정되기 전에는 결제할 수 없습니다.');
   const [hold] = b.holdId ? await tx.select().from(bookingHolds).where(eq(bookingHolds.id, b.holdId)).for('update') : [];
   if (hold && hold.status === 'ACTIVE') {
     await convertSoftHoldToReserved(tx, hold.slotId, hold.units);
     await tx.update(bookingHolds).set({ status: 'CONVERTED', releasedAt: now() }).where(eq(bookingHolds.id, hold.id));
-  } else if (!(await tryReserveDirect(tx, b.slotId, b.units))) {
+  } else if (hold?.status !== 'CONVERTED' && !(await tryReserveDirect(tx, b.slotId, b.units))) {
+    // 신청 시 이미 용량을 확보(CONVERTED)했으면 다시 잡지 않는다
     throw new AppError('CAPACITY_EXCEEDED', '결제 처리 중 시간대가 마감되었습니다. 결제는 취소됩니다.');
   }
   const [u] = await tx.update(bookings).set({ status: 'CONFIRMED', confirmedAt: now(), updatedAt: now() }).where(eq(bookings.id, b.id)).returning();
   const [s] = await tx.select().from(shipments).where(eq(shipments.id, b.shipmentId));
   if (s?.status === 'BOOKING_AVAILABLE') await transitionShipment(tx, s.id, 'BOOKED', SYSTEM_ACTOR, { reason: `예약 확정 ${b.code}` });
+  // 기사 운행에 이미 묶여 있으므로 결제와 동시에 배차 완료 상태가 된다
+  const [stop] = await tx.select().from(routeStops).where(and(eq(routeStops.bookingId, b.id), inArray(routeStops.status, ['PENDING', 'ARRIVED', 'INSTALLING'])));
+  if (stop) {
+    await transitionShipment(tx, b.shipmentId, 'ALLOCATED', SYSTEM_ACTOR, { reason: `기사 확정 운행 + 결제 완료 ${b.code}` });
+    if (paymentId) await schedulePayout(tx, { booking: u!, paymentId, routeId: stop.routeId });
+  }
   await notify(tx, 'BOOKING_CONFIRMED', { shipmentId: b.shipmentId, bookingId: b.id, vars: { date: b.deliveryDate, window: `${b.windowStart}-${b.windowEnd}` } });
   await analytics.track('booking_completed', { shipmentId: b.shipmentId, userId: actor.userId, properties: { bookingId: b.id, provisional: b.provisional, window: b.windowStart, totalKrw: b.totalKrw } }, tx);
   await audit(tx, actor, 'booking.confirm', 'booking', b.id);
@@ -504,6 +544,23 @@ export async function advanceAfterStored(tx: Tx, shipmentId: string): Promise<vo
   }
 }
 
+/** 예약이 잡고 있던 시간대 용량 반환: 신청 시 확보(CONVERTED)했거나 확정된 예약은 reserved, 아니면 soft hold */
+export async function releaseBookingCapacity(tx: Tx, b: typeof bookings.$inferSelect): Promise<void> {
+  const [hold] = b.holdId ? await tx.select().from(bookingHolds).where(eq(bookingHolds.id, b.holdId)) : [];
+  if (b.status === 'CONFIRMED' || hold?.status === 'CONVERTED') await releaseReserved(tx, b.slotId, b.units);
+  else if (hold?.status === 'ACTIVE') await releaseSoftHold(tx, hold.id, 'RELEASED');
+}
+
+/** 기사 운행에서 예약 stop 제거 (출발 전 PENDING 만). 제거한 route id 반환 */
+export async function detachBookingFromRoute(tx: Tx, bookingId: string): Promise<string | null> {
+  const removed = await tx
+    .update(routeStops)
+    .set({ status: 'REMOVED' })
+    .where(and(eq(routeStops.bookingId, bookingId), eq(routeStops.status, 'PENDING')))
+    .returning({ routeId: routeStops.routeId });
+  return removed[0]?.routeId ?? null;
+}
+
 // ------------------------------------------------------------------ cancel / reschedule
 export async function cancelBooking(actorOrAccess: { actor: Actor } | { access: CustomerAccess; user: SessionUser | null }, bookingId: string, reason: string, ip?: string | null) {
   const db = getDb();
@@ -521,17 +578,18 @@ export async function cancelBooking(actorOrAccess: { actor: Actor } | { access: 
       await assertShipmentAccess(tx, s0!, actor);
     }
     if (!['PENDING_PAYMENT', 'CONFIRMED'].includes(b.status)) throw new AppError('CONFLICT', '취소할 수 없는 예약 상태입니다.');
+    const stopRouteId = await detachBookingFromRoute(tx, b.id);
     const [s] = await tx.select().from(shipments).where(eq(shipments.id, b.shipmentId));
     const stage = cancellationStage(s!.status, true);
     const policy = await getSetting('cancellation_policy', tx);
     const rule = policy.stages[stage] ?? { allowed: false, feeKrw: 0 };
     if (!rule.allowed && actor.role !== 'ROLE_ADMIN') throw new AppError('CONFLICT', '배송 출발 이후에는 취소할 수 없습니다. 고객센터로 문의해 주세요.');
-    if (b.status === 'CONFIRMED') await releaseReserved(tx, b.slotId, b.units);
-    else if (b.holdId) await releaseSoftHold(tx, b.holdId, 'RELEASED');
+    await releaseBookingCapacity(tx, b);
+    await cancelPayoutForBooking(tx, b.id);
     const fee = Math.min(rule.feeKrw, b.totalKrw);
     await tx.update(bookings).set({ status: 'CANCELLED', cancelledAt: now(), cancelStage: stage, cancelFeeKrw: fee, updatedAt: now() }).where(eq(bookings.id, b.id));
+    if (stopRouteId) await recomputeRouteTimings(tx, stopRouteId);
     if (s!.status === 'ALLOCATED') {
-      await tx.update(routeStops).set({ status: 'REMOVED' }).where(and(eq(routeStops.shipmentId, s!.id), eq(routeStops.status, 'PENDING')));
       await transitionShipment(tx, s!.id, 'BOOKING_AVAILABLE', SYSTEM_ACTOR, { reason: `예약 취소(배차 후): ${reason}` });
     } else if (s!.status === 'BOOKED') {
       await transitionShipment(tx, s!.id, 'BOOKING_AVAILABLE', SYSTEM_ACTOR, { reason: `예약 취소: ${reason}` });

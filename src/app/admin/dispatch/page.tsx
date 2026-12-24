@@ -28,6 +28,29 @@ export default async function DispatchPage({ searchParams }: { searchParams: Pro
       <div className="mb-4">
         <PlanButtons date={date} />
       </div>
+      {board.requests.length > 0 && (
+        <section className="card mb-4 space-y-2" data-testid="booking-requests">
+          <h2 className="font-semibold">결제 전 예약 신청 {board.requests.length}건</h2>
+          <p className="text-xs text-slate-500">기사가 운행 일정 보드에서 확정하면 고객 결제(24시간)가 열립니다. 기사 앱을 쓰지 않는 협력 기사 건은 대리 확정할 수 있습니다.</p>
+          <ul className="space-y-1 text-sm">
+            {board.requests.map((r) => (
+              <li key={r.bookingId} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1">
+                <span>
+                  {r.code} · {r.district ?? r.zone} · {r.window}
+                </span>
+                {r.driverConfirmedAt ? (
+                  <Badge tone="amber">기사 확정 · 결제 기한 {formatSeoulTime(r.paymentDueAt)}</Badge>
+                ) : (
+                  <span className="flex items-center gap-1">
+                    <Badge tone="gray">기사 확정 대기</Badge>
+                    <ActionButton endpoint={`/api/admin/bookings/${r.bookingId}/confirm-driver`} label="대리 확정" />
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <section className="card mb-4 grid grid-cols-2 gap-2 text-sm sm:grid-cols-4" data-testid="backhaul-summary">
         <div>
           <div className="text-xs text-slate-500">공차 km (집하 결합 후)</div>

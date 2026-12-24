@@ -1,14 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { closeDb, getDb } from '@/server/db/client';
-import { bookingHolds, bookings, payments, pricingRules, refunds, shipments, shipmentStatusHistory } from '@/server/db/schema';
+import { bookingHolds, bookings, driverPayouts, payments, pricingRules, refunds, routeStops, shipments, shipmentStatusHistory } from '@/server/db/schema';
 import { cancelBooking, createBooking, createHold, createQuote, getBookingContext } from '@/server/modules/booking/booking.service';
 import { confirmPayment, createPayment, handlePaymentWebhook } from '@/server/modules/payments/payment.service';
 import { MockPaymentProvider } from '@/server/modules/payments/payment-provider';
 import { releaseExpiredHolds } from '@/server/modules/capacity/capacity.service';
-import { setClock } from '@/server/lib/clock';
+import { seoulDateTime, setClock } from '@/server/lib/clock';
 import { AppError } from '@/server/lib/errors';
-import { firstFittingSlot, loginAs, makeBookableShipment, slotRow, type Session } from './helpers';
+import { driverConfirm, firstFittingSlot, loginAs, makeBookableShipment, slotRow, type Session } from './helpers';
 
 let merchant: Session;
 let admin: Session;
@@ -31,8 +31,8 @@ const codeOf = async (p: Promise<unknown>) => {
   }
 };
 
-describe('예약 → 결제 → 확정 → 취소 (capacity 정합성)', () => {
-  it('hold 는 soft_hold 를 올리고, 결제 확정 시 reserved 로 전환, 취소 시 복구된다', async () => {
+describe('예약 신청 → 기사 확정 → 결제 → 확정 → 취소 (capacity 정합성)', () => {
+  it('hold 는 soft_hold 를 올리고, 예약 신청 시 reserved 로 전환, 기사 확정 후에만 결제, 취소 시 복구된다', async () => {
     const o = await makeBookableShipment(merchant, admin);
     const access = { token: o.bookingToken };
     const [s0] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));
@@ -53,7 +53,28 @@ describe('예약 → 결제 → 확정 → 취소 (capacity 정합성)', () => {
 
     const booking = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId, expectedTotalKrw: quote.totalKrw });
     expect(booking.status).toBe('PENDING_PAYMENT');
+    expect(booking.driverConfirmedAt).toBeNull();
     expect(booking.totalKrw).toBe(quote.totalKrw);
+    // 신청 즉시 용량 확보 (다른 고객이 같은 용량을 가져가지 못함)
+    const afterRequest = await slotRow(slot.id);
+    expect(afterRequest.softHoldUnits).toBe(before.softHoldUnits);
+    expect(afterRequest.reservedUnits).toBe(before.reservedUnits + s0!.totalCapacityUnits);
+
+    // 기사 확정 전에는 결제할 수 없다
+    expect(await codeOf(createPayment(access, null, { bookingId: booking.id, idempotencyKey: 'idem-early-' + booking.id }))).toBe('CONFLICT');
+    const trip = await driverConfirm(admin, booking.id);
+    const [bDriver] = await getDb().select().from(bookings).where(eq(bookings.id, booking.id));
+    expect(bDriver!.driverConfirmedAt).not.toBeNull();
+    // 결제 기한: 확정 후 24시간, 단 배송일 0시를 넘지 않음
+    const dueMs = bDriver!.paymentDueAt!.getTime() - bDriver!.driverConfirmedAt!.getTime();
+    expect(dueMs).toBeGreaterThan(0);
+    expect(dueMs).toBeLessThanOrEqual(24 * 3_600_000);
+    expect(bDriver!.paymentDueAt!.getTime()).toBeLessThanOrEqual(seoulDateTime(booking.deliveryDate, '00:00').getTime());
+    expect(trip.routeId).toBeTruthy();
+    // 결제 전 확정 정보 (차량·기사·인원·재고)
+    const ctxPre = await getBookingContext(access, null);
+    expect(ctxPre.assurance).toMatchObject({ vehicleName: expect.any(String), driverName: expect.any(String) });
+    expect(ctxPre.assurance!.crew).toBeGreaterThanOrEqual(1);
 
     // 금액 위변조 거절
     expect(await codeOf(createPayment(access, null, { bookingId: booking.id, idempotencyKey: 'idem-mismatch-' + booking.id, clientAmountKrw: 1 }))).toBe('PAYMENT_FAILED');
@@ -75,9 +96,16 @@ describe('예약 → 결제 → 확정 → 취소 (capacity 정합성)', () => {
     expect(ok.booking!.status).toBe('CONFIRMED');
     const afterConfirm = await slotRow(slot.id);
     expect(afterConfirm.softHoldUnits).toBe(before.softHoldUnits);
+    // 신청 시 확보한 용량을 결제 때 다시 잡지 않는다
     expect(afterConfirm.reservedUnits).toBe(before.reservedUnits + s0!.totalCapacityUnits);
     const [s1] = await getDb().select().from(shipments).where(eq(shipments.id, o.shipmentId));
-    expect(s1!.status).toBe('BOOKED');
+    // 기사 운행에 이미 묶여 있으므로 결제와 동시에 배차 완료
+    expect(s1!.status).toBe('ALLOCATED');
+    // 기사 정산: 배송일 17:00 지급 예약
+    const [po] = await getDb().select().from(driverPayouts).where(eq(driverPayouts.bookingId, booking.id));
+    expect(po!.status).toBe('SCHEDULED');
+    expect(po!.amountKrw).toBe(booking.totalKrw);
+    expect(po!.payoutAt.getTime()).toBe(seoulDateTime(booking.deliveryDate, '17:00').getTime());
 
     // 재승인 요청은 멱등 (reserved 이중 증가 없음)
     await confirmPayment(p1.id, { access });
@@ -98,6 +126,10 @@ describe('예약 → 결제 → 확정 → 취소 (capacity 정합성)', () => {
     expect(s2!.status).toBe('BOOKING_AVAILABLE');
     const rf = await getDb().select().from(refunds).where(eq(refunds.paymentId, p1.id));
     expect(rf).toHaveLength(1);
+    const [poAfter] = await getDb().select().from(driverPayouts).where(eq(driverPayouts.bookingId, booking.id));
+    expect(poAfter!.status).toBe('CANCELLED');
+    const stops = await getDb().select().from(routeStops).where(eq(routeStops.bookingId, booking.id));
+    expect(stops.every((x) => x.status === 'REMOVED')).toBe(true);
 
     // 모든 상태 변경은 history 에 기록
     const hist = await getDb().select().from(shipmentStatusHistory).where(eq(shipmentStatusHistory.shipmentId, o.shipmentId));
@@ -145,6 +177,7 @@ describe('예약 → 결제 → 확정 → 취소 (capacity 정합성)', () => {
     const hold = await createHold(access, null, slot.id);
     const quote = await createQuote(access, null, slot.id);
     const b = await createBooking(access, null, { holdId: hold.holdId, quoteId: quote.quoteId });
+    await driverConfirm(admin, b.id);
     const p = await createPayment(access, null, { bookingId: b.id, idempotencyKey: 'wh-' + b.id });
     const body = (amount: number, eventId: string) => JSON.stringify({ eventId, type: 'PAYMENT_CONFIRMED', providerPaymentId: p.providerPaymentId, amountKrw: amount });
 
